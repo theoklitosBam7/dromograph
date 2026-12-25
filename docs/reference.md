@@ -1,0 +1,276 @@
+# Dromograph reference
+
+The [README](../README.md) shows how to install Dromograph and read a result. This page has the details. Commands with a path in `examples/` need a copy of the repository, and run from its root.
+
+- [Commands](#commands)
+- [Viewing runs](#viewing-runs)
+- [Tries and pool sizes](#tries-and-pool-sizes)
+- [GitHub Actions import](#github-actions-import)
+- [Flow files](#flow-files)
+- [Trace output policy](#trace-output-policy)
+- [MCP tools](#mcp-tools)
+- [SVG export](#svg-export)
+- [Session inspection](#session-inspection)
+
+## Commands
+
+`FLOW` is a [flow file](#flow-files), `TRACE` is a saved run and `RUN` is either one. `FLOW` and `RUN` can also be the word `example`. If you have a file with that name, write `./example`.
+
+| Command | Result |
+| --- | --- |
+| `run FLOW [TRACE]` | Prints the events. With a second path, also saves a trace to that new file |
+| `explain RUN` | Prints the attempts that decided the finish time, and why each one started when it did |
+| `tries RUN` | Simulates 1,000 tries for each pool size, and prints pass rates and finish times |
+| `tui RUN...` | Opens one or more runs in the terminal viewer |
+| `gui RUN...` | Opens one or more runs in the macOS window |
+| `replay TRACE` | Checks a trace and prints its events |
+| `diagram RUN` | Writes a sequence diagram to stdout as SVG |
+| `github` | Lists the workflows of the repository you are in |
+| `github NAME [FILE]` | Reads the recent runs of that workflow, or of the workflow of a run if `NAME` is a run ID, and opens them in the window. With `FILE`, saves a flow file there instead. See [GitHub Actions import](#github-actions-import) |
+| `actions WORKFLOW JOBS [HISTORY...]` | Prints a flow file made from a finished [GitHub Actions run](#github-actions-import). Job lists of more runs add recorded waits and failures |
+| `mcp` | Serves the [MCP tools](#mcp-tools) on stdin and stdout |
+| `pi FILE`, `codex FILE` | Lists [event categories](#session-inspection) from a session file |
+| `example` | Prints the built-in example, to save and edit it |
+| `help` | Prints the commands; `--help` and `-h` do the same |
+| `help github` | Prints how to import your own GitHub Actions runs, also step by step |
+| `version` | Prints the version; `--version` does the same |
+
+Exit status 0 means the command worked, even if the simulated workflow failed. Status 2 means bad usage, an unreadable or invalid file, a trace that does not replay, a GitHub Actions run that cannot be imported, or a diagram over its limits. `tui` returns 1 if its input or output is not a terminal, or if a terminal error stops it. `mcp` returns 1 if the server fails.
+
+Error messages go to stderr, so redirected output never contains them. They name the file, and where possible the command to run next. `tries` also writes its elapsed time to stderr.
+
+## Viewing runs
+
+The Tour button or `?` starts five short steps that explain the run in the window. The left and right arrows move between the steps, and `Esc` ends the tour. Only the highlighted controls respond until then. Changes you make in the last two steps stay as a what-if.
+
+Both viewers open with the same lines as `explain`. A file that is not from GitHub Actions has no repository, so its file name is the title. Its times are in ticks, such as `t+34` for a point in time. An imported run uses hours, minutes and seconds.
+
+Below that, the viewers draw one lane per task on the simulated clock:
+
+- A heavy line is an attempt that decided the finish time. The window joins these attempts into one line from the start to the end.
+- A thin line is an attempt that did not affect the finish time.
+- An amber dotted line is time a task was ready but had to wait for a worker, units or a [runner](#recorded-attempts). It is heavier where a wait for a runner decided the finish time.
+- Red marks a failure, amber a timeout and blue a cancellation. The terminal also ends these attempts with `✗`, `!` and `/`, so it stays readable with `NO_COLOR`.
+- Attempts that start after the playhead are dimmed.
+
+Changing the workers, units or try simulates the workflow again as a what-if, on the same time scale as the opened run. The opened run never changes, and a new what-if replaces the last one. What-ifs are not saved. To keep one, copy its numbers into the flow file.
+
+| Action | Terminal | Window |
+| --- | --- | --- |
+| Play or pause | `space` | Play, or space |
+| Step back or forward | `h` `l`, or left and right arrows | Previous and Next, or left and right arrows |
+| Go to the start or end | `g` `G` | Start and End, or the Home and End keys |
+| Go to any time | | Click or drag on the chart |
+| Workers up or down | `w` `W` | + and − |
+| Units up or down | `c` `C` | + and − |
+| Next or previous try | `s` `S` | + and − |
+| Next failing try | `n` | Show the next failing try |
+| All tries and pool sizes | `f`, then click a try or a size | Always shown; click a try or a size |
+| Undo the what-if | `0` | Undo changes |
+| Next file, including the what-if | `r` | Next file |
+| Start or end the tour | | Tour or `?`, then End tour or `Esc` |
+| Quit | `q` | Close the window |
+
+In the window, rest the pointer on a button, a try or a pool size to see what a click does, with its key if it has one. On a try or a pool size, the tooltip also shows the result.
+
+Units move to the next capacity in the pool size table, which can be more than one unit away. An imported run has no real units, costs or budget, so Dromograph hides them. They appear if you give a task other `units` or another `cost` in the file, or set `capacity` below the number of tasks.
+
+The terminal needs at least 80×24. If the tasks do not fit, the lanes follow the task at the cursor.
+
+## Tries and pool sizes
+
+A try is one simulated run of the workflow. Its number is the `seed` in the flow file, and the same number always gives the same result. The `tries` command runs tries 0 to 999 for each pool size. The viewers draw the first 100, and their pass rates cover all 1,000.
+
+A pool size is a number of workers and units. The command finds the most workers and units the workflow uses when neither is limited. It then simulates up to eight evenly spaced values of each, plus the current ones. Small workflows get every size in that range. Larger ones get a sample, so a size between two rows can be better than the reported best.
+
+The best pool has the most passing tries, then the earliest time within which 95% of them finish, then the fewest workers, then the fewest units. Finish times cover passing tries only, so compare them between sizes with similar pass counts.
+
+A pass rate is an estimate. For 95 of every 100 workflows it is within about 3 points of the exact rate for the simulated model. For example, three tasks that each fail 30% of the time pass together 34.3% of the time, and Dromograph reports about 34%. Every pool size uses the same tries, so a difference between two sizes comes from the pool and not from different draws.
+
+The model assumes that failures are independent. Real failures often have a shared cause, such as a network outage, so a real pass rate can differ even if every `fail_pct` is correct.
+
+On a 10-core Apple Silicon Mac, the 40,000 simulations for `examples/release.json` take about 10 ms, or 55 ms with `BLOOD_THREADS=1`. The output is identical.
+
+## GitHub Actions import
+
+`dromograph github NAME` needs [`gh`](https://cli.github.com), signed in, and a clone of your repository. It takes the newest run of that workflow that passed without a rerun, adds the recorded waits and failures of the 60 most recent runs, and opens the window. The flow file is temporary, so give a file name to keep it: `dromograph github "CI" flow.json` saves the file and does not open the window.
+
+To choose the run yourself, give its ID in place of the name. `gh run list` shows the IDs, and the ID is also the number in the address of the run on GitHub. The simulation then has the jobs and dependencies of that run. If the run has reruns, Dromograph reads its first attempt.
+
+The flow file holds the names of the repository, workflow, branch and jobs, so check it before you share it.
+
+### What `dromograph github` can access
+
+- It runs `gh`, which owns your sign-in. Dromograph never asks for your token and does not store it.
+- It only reads: the list of workflows, the list of runs, one run, its workflow file and the job lists. It changes nothing on GitHub and uploads nothing.
+- It starts `gh` directly and not through a shell, so a workflow or file name cannot run a command. Each request stops after 60 seconds or 8 MB.
+- It runs the first `gh` in your `PATH`, as your shell does.
+- The other commands and the [MCP server](#mcp-tools) use no network and start no program.
+
+### How a run becomes tasks
+
+One tick is one second. Each job or matrix variant becomes a task, and `needs` becomes `deps`. A task lasts from the end of its last need to the end of the job, so it includes the wait for a runner. Workers and units start at the number of tasks, so nothing limits the run at first. `fail_pct` is 0, because failures come from the [recorded attempts](#recorded-attempts). If you import one run without a history, every job passes, because one run cannot show how often a job fails.
+
+- **Skipped jobs** have no task. The jobs after them take over their needs.
+- **Failed and cancelled jobs** in the chosen run keep their task and repeat their recorded attempts, like any other job. If none of those attempts can be used, or there is no history, the job **passes in the simulation** with its recorded time. A warning names it, and also names the jobs that were skipped after it.
+- **Long waits** of more than 60 seconds give a warning if the job has no recorded attempts to repeat. If all your runners were busy, a simulation with fewer workers counts that wait twice.
+- **Reusable workflows** give one task for each job that ran, but the import does not read the dependencies between those jobs.
+
+GitHub creates a job when its needs have ended. The import refuses a run if a job was created more than 5 seconds from that time, if a job name does not match the workflow file, or if the run is a rerun. A rerun mixes the times of several attempts, so `dromograph github` reads the first attempt. By hand, save it from `runs/RUN_ID/attempts/1/jobs`.
+
+The import accepts up to 100 jobs. Without changes, the simulated finish normally equals the real one. That shows that the import is consistent, not that a predicted change is correct. Job times also vary between runs, so one run can point at the wrong job.
+
+### Recorded attempts
+
+One finished run hides long waits for a runner and jobs that never got one. The import therefore reads the job lists of more runs, and each simulated attempt repeats one recorded attempt of the job with the same name: its wait, its duration and its result.
+
+The built-in example has run 1001, then run 1002 with its rerun.
+
+| Recorded attempt | Use |
+| --- | --- |
+| Passed | A pass, with its wait and duration |
+| Dropped: cancelled after 15 minutes without a runner | A failure after that wait |
+| Temporary: failed, then passed in a rerun of the same run | A failure |
+| Defect: failed and never passed in that run | Left out, because it is probably not chance. If the job never passed, its defects count, so it always fails |
+| Cancelled for another reason | Left out |
+| Copied by GitHub into a partial rerun | Left out, because it is a duplicate |
+
+A job with `continue-on-error` can fail without failing the run, so its temporary failures and defects count as passes, with their real duration. A warning names it. The setting can be an expression of the form `${{ matrix.os == 'windows-latest' }}`. It is checked for each variant, if the YAML file lists the values of `os` and the job name shows one of them. Any other expression counts as true for every variant. A dropped attempt still counts as a failure.
+
+The import prints these counts for each job to stderr, with the middle and longest wait of the passes. It warns about jobs that never passed and jobs with fewer than 30 attempts to repeat, and uses at most the newest 200. The job list does not say why GitHub cancelled a job, so a drop is recognized by its missing runner and its time, 895 to 910 seconds.
+
+Keep these limits in mind:
+
+- **The period matters.** Runner shortages come and go, and old runs do not predict the next one. Import a recent period on its own to compare.
+- **Attempts are independent here.** In a real shortage, a rerun is likely to wait too, so real results can be worse.
+- **Retries start at 0.** A simulated retry starts at once, but on GitHub someone must restart the job after the run ends.
+- **Rates can be too low.** Failures that nobody reran, and waits that someone cancelled, are left out.
+
+A job holds its worker while it waits for a runner. To try a faster job, set its `history` to `[]` and change its `ticks`.
+
+### Import by hand
+
+`dromograph help github` prints each step as `gh` commands that you can paste. They save the workflow's YAML file and the job lists. `actions` then turns those files into a flow file, and makes no network request itself.
+
+- The first job list supplies the tasks and dependencies, so choose a run in which every job passed. Its own attempts count too.
+- The order of the other job lists does not matter, and a job that appears twice counts once. Save them with `filter=all`, which includes the reruns.
+- The output from `gh run view --json jobs` does not work, because it leaves out the time when GitHub created each job.
+
+## Flow files
+
+A flow file is JSON that describes one workflow for Dromograph. It is not the YAML file that GitHub runs. `dromograph github` and `actions` write flow files, and you can also write one by hand. Start from one that works, such as `dromograph example > flow.json`.
+
+[The demo](../examples/demo.json) is a small complete flow file. Every field is required except `source` and `history`, unknown fields are rejected, and numbers are unsigned integers.
+
+| Field of the file | Meaning |
+| --- | --- |
+| `source` | Optional. The GitHub Actions run behind the workflow: `repository`, `workflow`, `run`, `branch` and `date`. `actions` fills it in. With it, one tick is one second, and Dromograph shows times in hours, minutes and seconds |
+| `seed` | The number of the try; selects the failure draws and recorded attempts |
+| `workers` | Most attempts that can run at once; at least 1 |
+| `capacity` | Most units that running attempts can use together; at least 1 |
+| `budget` | Most that all attempts can cost together |
+| `cancel` | Tick at which the run is cancelled; 0 means never |
+| `tasks` | 1 to 128 tasks; when several are ready, the first in the file starts first |
+
+| Field of a task | Meaning |
+| --- | --- |
+| `id` | Unique name of 1 to 100 printable ASCII characters; spaces are allowed, but not at the start or end. The viewers shorten the middle of long names |
+| `deps` | IDs of the tasks that must succeed first, without repeats or cycles |
+| `ticks` | Duration of an attempt, 1 to 1,000,000 |
+| `timeout` | Longest an attempt can run; at least 1 |
+| `units` | Units an attempt uses, from 1 to `capacity` |
+| `cost` | Charge for each attempt; can be 0 |
+| `retries` | Extra attempts after a failure or timeout, 0 to 16 |
+| `fail_pct` | Failure threshold, 0 to 100 |
+| `history` | Optional. Up to 200 recorded attempts, which replace `ticks` and `fail_pct` |
+
+- **Timeouts:** an attempt times out when `ticks` is greater than `timeout`. If they are equal, it can still pass. For a recorded attempt, `run` counts and `wait` does not.
+- **Failures:** an attempt fails if its draw is below `fail_pct`. The draw is the xxHash64 of the text `ID#ATTEMPT`, such as `test#1`, with `seed` as the hash seed, modulo 100. It does not depend on the position of the task in the file, so you can reorder tasks and keep the same failures.
+- **Recorded attempts:** an entry such as `{"wait": 303, "run": 219, "passed": true}` waits 303 ticks for a runner and then runs for 219. If no runner came, `run` is 0 and `passed` is false. The attempt takes its worker and units, and is charged, when the wait starts. The same hash, modulo the number of entries, selects the entry.
+- **Retries:** a failed attempt is queued again at once, but it can still wait for a worker or units.
+- **Budget:** each attempt is charged when it starts, with no refunds. A task that is ready but costs more than the remaining budget fails.
+- **Failed tasks:** a task that fails for good blocks every task that depends on it. Independent tasks continue.
+- **Cancellation:** it happens before any attempt that would finish on the same tick.
+
+In the demo, `test` and `lint` start together at tick 2. `test` fails at tick 6 with draw 54, passes on its second attempt, and `ship` finishes at tick 11 with 13 spent. Set `cancel` to 3 to interrupt both workers.
+
+[`examples/release.json`](../examples/release.json) is a release pipeline with a deadline at tick 40. It passes on try 27, which it opens with, but only about half of all tries pass. In either viewer, go to the next failing try, which is 28, then raise the units from 6 to 8. That try now passes in 38 ticks.
+
+## Trace output policy
+
+To save a trace and check it later:
+
+```sh
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dromograph.XXXXXX")
+dromograph run examples/demo.json "$RUN_DIR/demo.json"
+dromograph replay "$RUN_DIR/demo.json"
+```
+
+A trace holds the flow and its events. Replay simulates the workflow again and compares every event. This detects changes, but it does not prove who wrote the file.
+
+New traces have version 3, which added recorded attempts and the `wait` event. Traces of versions 1 and 2 still replay and open, but cannot have a `history`. What-ifs on a version 1 trace keep its draw: (seed mod 100 + 7 × task position + 41 × earlier attempts) mod 100, with positions counted from 0. Those failures are correlated, so the pass rates of a version 1 trace can be far too high or too low. For independent failures, run `tries` on the flow file.
+
+Choose a new path each time, outside temporary storage if you want to keep the trace. Dromograph refuses any path that exists, including symlinks and other names for the input file. It writes the trace to a staging file that only you can read, then publishes it with a hard link, so readers never see a partial trace. The filesystem must support hard links.
+
+For a trace named `NAME`, you can find two other files beside it:
+
+- `.NAME.lock` coordinates writers and stays after the run. Leave it in place. The lock does not recognize two names for the same path.
+- `NAME.dromograph-part` is the staging file. It remains only if a run was interrupted, and it blocks new traces with that name. Choose another name, or delete it when no run is writing.
+
+Use a directory you trust. This does not protect against hostile changes to the directory, or guarantee that a trace survives a power loss.
+
+## MCP tools
+
+`dromograph mcp` serves newline-delimited JSON-RPC on stdin and stdout. It opens no network connection, starts no program, and reads or writes no files. All data is passed inline.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `validate` | A workflow | Whether the workflow is valid |
+| `simulate` | A workflow | The complete trace |
+| `explain` | A workflow | The attempts that decided the finish time, with reasons |
+| `forecast` | A workflow | Pass counts out of 1,000 and finish times for each pool size, the best size, and the seeds of the first 20 tries that fail now |
+| `replay` | A trace | Whether the trace replays |
+
+The arguments object is the content of a [flow file](#flow-files) or a trace. Results contain `structuredContent` and the same data as JSON text.
+
+The limits are 131,072 bytes per input line and 32 tasks. `simulate`, `explain` and `replay` accept up to 256 events, and `simulate` returns up to 48,000 bytes of trace.
+
+The server supports clients that use the 2025-06-18 and 2025-11-25 handshakes, and stateless 2026-07-28 requests. To add it to a client, set the command to the absolute path of the program, such as `/Users/you/.local/bin/dromograph`, and the arguments to `["mcp"]`. You can also try it without a client:
+
+```sh
+python3 - <<'PY' | dromograph mcp
+import json
+from pathlib import Path
+
+messages = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "demo", "version": "1"}}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "simulate", "arguments": json.loads(Path("examples/demo.json").read_text())}},
+]
+for message in messages:
+    print(json.dumps(message))
+PY
+```
+
+Response 3 holds the trace in `result.structuredContent`. [The smoke test](../tests/smoke.py) has requests for every tool.
+
+## SVG export
+
+```sh
+dromograph diagram examples/demo.json > demo.svg
+```
+
+The shell replaces an existing `demo.svg`, so choose a new name to keep the old one. The limits are 24 tasks and 256 events. Each task has a numbered lane. Punctuation in task names becomes an underscore, except for hyphens.
+
+## Session inspection
+
+```sh
+dromograph pi examples/pi.jsonl
+dromograph codex examples/codex.jsonl
+```
+
+These commands print the position and category of each record in a Pi or Codex session file, and never its content. Records they do not recognize appear as `unknown`. Sessions have no scheduling data, so they cannot be simulated or replayed. Use synthetic or sanitized files only. Dromograph never searches for session directories.

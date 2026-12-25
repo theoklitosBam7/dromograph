@@ -67,6 +67,7 @@ with tempfile.TemporaryDirectory() as root:
     # The built-in example is the import of the example files, and every report accepts it.
     example = cli("example")
     assert example.stdout == cli("actions", "examples/actions.yml", "examples/actions-jobs.json", "examples/actions-history.json").stdout
+    assert cli("explain", "example").stdout.decode() in Path("README.md").read_text()
     assert all(cli(command, "example").returncode == 0 for command in ("run", "tries", "diagram"))
     assert b'dromograph github "CI"' in cli("help", "github").stdout
     # An installed program needs nothing from the repository.

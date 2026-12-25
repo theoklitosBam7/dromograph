@@ -14,7 +14,7 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 
 ## Invariants
 
-**Replay.** A saved trace replays only if `simulate` returns identical events for its version. A change to event order, event fields or the failure draw therefore needs a new `VERSION`, with every older version still replayable. `tests/v1-trace.json` and `tests/v2-trace.json` were saved by the programs of those versions, so never regenerate them. Read [workflow semantics](README.md#workflow-semantics) before changing `model.blood`, `engine.blood` or `trace.blood`.
+**Replay.** A saved trace replays only if `simulate` returns identical events for its version. A change to event order, event fields or the failure draw therefore needs a new `VERSION`, with every older version still replayable. `tests/v1-trace.json` and `tests/v2-trace.json` were saved by the programs of those versions, so never regenerate them. Read [flow files](docs/reference.md#flow-files) before changing `model.blood`, `engine.blood` or `trace.blood`.
 
 **Tries.** Pass rates are estimates from seeds 0 to 999, so present them as estimates. Failures must stay independent across tasks and attempts. All pool sizes use the same seeds, which keeps comparisons between sizes fair.
 
@@ -35,11 +35,11 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 - **Words on screen:** the reader is new to Dromograph. Say "try" where the code says `seed`. A "flow file" is Dromograph's JSON and a "workflow file" is GitHub's YAML, in messages and docs alike. Put the title, origin and pass rate first in both viewers, `explain` and `tries`. Write every time with `at_time`, `duration` or `cell_time` from `model.blood`, which give clock times for a flow with a `source` and ticks for any other. Show units, costs and the budget only when `only_time` is false.
 - **Tour:** its text is `tour_text` in `viewer.blood`. When you add, move or rename a control in the window, update the step that explains it, and add each new `Nav` to `responds` if a step needs it. `draw_tour` hangs the card from the section it explains, so keep the card free of fixed coordinates.
 - **Tooltips:** draw a new window button with `press`, or with `note_hover` and `tip` in a row, and give its `Nav` a text in `hint` in `viewer.blood`. Texts in the right column must fit in `RAIL`, 316 points.
-- **First steps:** an installed program has no repository beside it, so its messages must not point to `examples/` or the README. `guide.blood` holds the built-in example and the GitHub commands; in that text, indent commands only. After a change to the example files or the import, replace `EXAMPLE` with the new output of `actions`. The version is in both `package.blood` and `main.blood`.
+- **First steps:** an installed program has no repository beside it, so its messages must not point to `examples/`, the README or `docs/`. `guide.blood` holds the built-in example and the GitHub commands; in that text, indent commands only. After a change to the example files or the import, replace `EXAMPLE` with the new output of `actions`. The version is in both `package.blood` and `main.blood`.
 - **Desktop chart:** draw with `paint_rect` and `paint_text`. `v.canvas` drops everything past 256 strokes, and a 128-task run needs more.
-- **Writing files:** all trace writes go through `publish.blood`, which refuses existing paths and aliases. Read the [trace output policy](README.md#trace-output-policy) before changing it.
-- **MCP tools:** accept bounded inline data only, with no paths or file access. The limits are in [MCP tools](README.md#mcp-tools).
-- **GitHub Actions import:** refuse a run instead of guessing its dependencies. The check against each job's `created_at` time is what catches a wrong workflow file. Pass every name from the files through `clean` before you print it. Only attempts that say something about chance go into a task's `history`; the table in [Several runs](README.md#several-runs) says which.
+- **Writing files:** all trace writes go through `publish.blood`, which refuses existing paths and aliases. Read the [trace output policy](docs/reference.md#trace-output-policy) before changing it.
+- **MCP tools:** accept bounded inline data only, with no paths or file access. The limits are in [MCP tools](docs/reference.md#mcp-tools).
+- **GitHub Actions import:** refuse a run instead of guessing its dependencies. The check against each job's `created_at` time is what catches a wrong workflow file. Pass every name from the files through `clean` before you print it. Only attempts that say something about chance go into a task's `history`; the table in [Recorded attempts](docs/reference.md#recorded-attempts) says which.
 - **Session imports:** print only allowlisted event categories, never payloads. Use synthetic or sanitized fixtures.
 
 ## Verify
@@ -54,7 +54,7 @@ Run `blood test` while you edit. A code change is done when all of these hold:
 
 2. You ran the changed command or viewer on `examples/release.json` and `examples/demo.json`. Write any traces to a new temporary directory.
 3. For a viewer change, you looked at a render of each state you changed, and at an 80×24 terminal.
-4. The README matches the new behavior. Its evidence section says what each test covers and what it does not prove.
+4. The docs match the new behavior. `docs/reference.md` owns the details, and `docs/development.md` says what each test covers and what it does not prove. `README.md` stays a short start for a new user. It holds the exact output of `explain example`, which the smoke tests compare, and `docs/assets/window.png` shows that example in the window.
 
 ### Rendering the viewers
 
