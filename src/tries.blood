@@ -17,18 +17,136 @@ pub fn tries(f: Flow, version: u64) -> Vec<Try> needs { std.tasks.Tasks } {
     let all: Vec<Try> = []
     for seed in 0..TRIES {
         trial.seed = seed
-        let events = simulate(trial, version)
-        let one = Try { passed: false, finish: 0, spent: 0 }
-        let passes: u64 = 0
-        for e in events {
-            if e.state == "success" { passes += 1 }
-            one.finish = e.tick
-            one.spent = e.spent
-        }
-        one.passed = passes == f.tasks.len()
-        all.push(one)
+        all.push(outcome(f, simulate(trial, version)))
     }
     move all
+}
+
+priv fn outcome(f: Flow, events: Vec<Event>) -> Try {
+    let one = Try { passed: false, finish: 0, spent: 0 }
+    let passes: u64 = 0
+    for e in events {
+        if e.state == "success" { passes += 1 }
+        one.finish = e.tick
+        one.spent = e.spent
+    }
+    one.passed = passes == f.tasks.len()
+    one
+}
+
+/// What one task does to all tries. `failed` counts tries in which it fails for good,
+/// `no_runner` and `timed_out` say how many of those have that reason. `decided` counts
+/// passing tries with the task on the deciding chain. `held` adds up its ticks there,
+/// and `waited` is the part of them without a runner.
+@derive(Copy)
+pub struct Blame { failed: u64, no_runner: u64, timed_out: u64, decided: u64, held: u64, waited: u64 }
+
+/// Where to start, over all tries. `tasks` is in file order. `time` adds up the finish
+/// times of the passing tries, and so do all `held` together. A failing try in which no
+/// task fails for good counts in `over_budget` or else in `cancelled`.
+pub struct Focus { tasks: Vec<Blame>, passed: u64, time: u64, over_budget: u64, cancelled: u64 }
+
+/// All tries of one pool size, with the tasks that fail them or decide their finish.
+pub fn survey(f: Flow, version: u64) -> (Vec<Try>, Focus) needs { std.tasks.Tasks } {
+    let deps = dependencies(f)
+    let floor = longest_path(f)
+    let t = Trace { version, flow: f.clone(), events: [] }
+    let all: Vec<Try> = []
+    let none = Blame { failed: 0, no_runner: 0, timed_out: 0, decided: 0, held: 0, waited: 0 }
+    let sum = Focus { tasks: Vec.filled<Blame>(f.tasks.len(), none), passed: 0, time: 0, over_budget: 0, cancelled: 0 }
+    for seed in 0..TRIES {
+        t.flow.seed = seed
+        t.events = simulate(t.flow, version)
+        let one = outcome(f, t.events)
+        add_try(t, study_with(t, deps, floor), mut sum)
+        all.push(one)
+    }
+    (move all, move sum)
+}
+
+priv fn add_try(t: Trace, s: Study, mut sum: Focus) {
+    if s.passed {
+        sum.passed += 1
+        sum.time += s.finish
+        let seen: Vec<u64> = []
+        for i in s.chain {
+            let one = s.spans[i]
+            sum.tasks[one.task].held += one.end - one.start
+            sum.tasks[one.task].waited += one.launch - one.start
+            // A retried task can be on the chain more than once.
+            if seen.contains(one.task) { continue }
+            seen.push(one.task)
+            sum.tasks[one.task].decided += 1
+        }
+        return
+    }
+    let found = false
+    for one in s.spans {
+        if !(one.ending is .Failed | .TimedOut) || one.attempt <= t.flow.tasks[one.task].retries { continue }
+        found = true
+        sum.tasks[one.task].failed += 1
+        if one.ending is .TimedOut { sum.tasks[one.task].timed_out += 1 }
+        else if one.launch == one.end { sum.tasks[one.task].no_runner += 1 }
+    }
+    if found { return }
+    if t.events.any({ e => e.state == "budget" }) { sum.over_budget += 1 } else { sum.cancelled += 1 }
+}
+
+// A share in percent that says 100% only for all of them, and "-" only for none.
+priv fn percent(n: u64, of: u64) -> str {
+    if n == 0 { return "-" }
+    if n == of { return "100%" }
+    let share = (n * 100 + of / 2) / of
+    if share == 0 { "<1%" } else { "${std.num.min(share, 99)}%" }
+}
+
+priv fn portion(n: u64, of: u64) -> str { if n == of { "all" } else { "${percent(n, of)} of" } }
+
+priv fn failure_line(f: Flow, all: Focus, room: u64) -> str {
+    let failing = TRIES - all.passed
+    let top: u64 = 0
+    for i in 0..all.tasks.len() { if all.tasks[i].failed > all.tasks[top].failed { top = i } }
+    let one = all.tasks[top]
+    if all.over_budget > one.failed && all.over_budget >= all.cancelled { return "the budget runs out in ${portion(all.over_budget, failing)} failing tries" }
+    if all.cancelled > one.failed { return "${portion(all.cancelled, failing)} failing tries reach the cancel time ${at_time(f, f.cancel)}" }
+    let (count, why) = if one.no_runner >= one.timed_out { (one.no_runner, "no runner") } else { (one.timed_out, "timeout") }
+    let reason = if count == one.failed { " ($why)" } else if count * 2 > one.failed { " (mostly $why)" } else { "" }
+    let rest = " fails in ${portion(one.failed, failing)} failing tries$reason"
+    "${shorten(f.tasks[top].id, std.num.max(room.saturating_sub(rest.len()), 12))}$rest"
+}
+
+priv fn time_line(f: Flow, all: Focus, room: u64) -> str {
+    let top: u64 = 0
+    for i in 0..all.tasks.len() { if all.tasks[i].held > all.tasks[top].held { top = i } }
+    let one = all.tasks[top]
+    let waits = if one.waited * 2 > one.held { " (mostly no runner)" } else { "" }
+    let rest = " takes ${duration(f, one.held / all.passed)} of the average ${duration(f, all.time / all.passed)}$waits"
+    "${shorten(f.tasks[top].id, std.num.max(room.saturating_sub(rest.len()), 12))}$rest"
+}
+
+/// What to fix first, over all tries: what fails most of them, then what takes the most
+/// time in those that pass. Names lose their middle if a line would pass `room`.
+pub fn fix_lines(f: Flow, all: Focus, room: u64 = std.u64.MAX) -> Vec<str> {
+    let lines: Vec<str> = []
+    if all.passed < TRIES { lines.push("Fix first: ${failure_line(f, all, room.saturating_sub(11))}") }
+    if all.passed > 0 {
+        let start = if lines.is_empty() { "Fix first: " } else { "Then: " }
+        lines.push("$start${time_line(f, all, room.saturating_sub(start.len()))}")
+    }
+    move lines
+}
+
+/// Every task that fails a try or decides a finish time, in file order.
+pub fn blame_table(f: Flow, all: Focus) -> str {
+    let result = "Over all $TRIES simulated tries:\n  fails: share of the failing tries in which the job fails\n  decides: share of the passing tries in which it decides the finish time\n  time: its average part of that finish time\n\n"
+    result.push("${pad("fails", 7)}${pad("decides", 10)}${pad("time", 9)}   job\n")
+    for i in 0..all.tasks.len() {
+        let one = all.tasks[i]
+        if one.failed == 0 && one.decided == 0 { continue }
+        let time = if one.decided == 0 { "-" } else { cell_time(f, one.held / all.passed) }
+        result.push("${pad(percent(one.failed, TRIES - all.passed), 7)}${pad(percent(one.decided, all.passed), 10)}${pad(time, 9)}   ${f.tasks[i].id}\n")
+    }
+    move result
 }
 
 pub fn odds(f: Flow, all: Vec<Try>) -> Odds {

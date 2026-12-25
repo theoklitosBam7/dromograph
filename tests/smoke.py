@@ -226,10 +226,14 @@ def draw(seed, text):
 doomed = [s for s in range(1000) if draw(s, "test#1") % 100 < 55 and draw(s, "test#2") % 100 < 55]
 assert odds["tries"] == 1000 and odds["current"]["passed"] == 1000 - len(doomed)
 assert odds["failing_seeds"] == doomed[:20]
+fix = odds["fix_first"]
+assert fix["summary"][0] == "Fix first: test fails in all failing tries" and fix["cancelled"] == fix["over_budget"] == 0
+assert {job["task"]: job["fails"] for job in fix["jobs"]} == {"fetch": 0, "test": len(doomed), "lint": 0, "ship": 0}
 unlucky = [s for s in range(1000) if draw(s, "test#1") % 3 == 2 and draw(s, "test#2") % 3 == 2]
 repeated = r[14]["result"]["structuredContent"]
 assert 0 < len(unlucky) and repeated["current"]["passed"] == 1000 - len(unlucky)
 assert repeated["failing_seeds"] == unlucky[:20]
+assert [job["no_runner"] for job in repeated["fix_first"]["jobs"] if job["task"] == "test"] == [len(unlucky)]
 assert r[None]["error"]["code"] == -32700
 meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28",
         "io.modelcontextprotocol/clientCapabilities":{}}

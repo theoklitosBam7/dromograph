@@ -20,6 +20,8 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 
 **Deciding chain.** The chain from `study` accounts for every tick from zero to the finish, and each attempt starts when the one before it ends. The wait for a runner is part of an attempt, from `start` to `launch`. Any other new reason to wait in the scheduler needs a matching `Cause` in `insight.blood`.
 
+**What to fix first.** `survey` adds up the deciding chains of all passing tries, so the `held` ticks of all tasks equal the total finish time. Every failing try counts for a task that failed for good, or else in `over_budget` or `cancelled`. It is a summary of all tries, so keep it apart from lines about the try on screen.
+
 **Determinism.** Threaded and inline runs give byte-identical stdout. Send host timing and error messages to stderr.
 
 **Opened runs.** Viewers never modify an opened run. Changes go into the single what-if, which is always last in `readings`.
@@ -32,7 +34,7 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 
 - **Workflow or trace fields:** `protocol.blood` holds hand-written JSON schemas. Update them with the structs in `model.blood` and `trace.blood`.
 - **Viewers:** put state, wording and colors in `viewer.blood`, and only layout in `terminal.blood` and `desktop.blood`. Give each terminal color a matching shape or word, because `NO_COLOR` removes the color.
-- **Words on screen:** the reader is new to Dromograph. Say "try" where the code says `seed`. A "flow file" is Dromograph's JSON and a "workflow file" is GitHub's YAML, in messages and docs alike. Put the title, origin and pass rate first in both viewers, `explain` and `tries`. Write every time with `at_time`, `duration` or `cell_time` from `model.blood`, which give clock times for a flow with a `source` and ticks for any other. Show units, costs and the budget only when `only_time` is false.
+- **Words on screen:** the reader is new to Dromograph. Say "try" where the code says `seed`. A "flow file" is Dromograph's JSON and a "workflow file" is GitHub's YAML, in messages and docs alike. Put the title, origin and pass rate first in both viewers, `explain` and `tries`, then `fix_lines` where it is shown. Write every time with `at_time`, `duration` or `cell_time` from `model.blood`, which give clock times for a flow with a `source` and ticks for any other. Show units, costs and the budget only when `only_time` is false.
 - **Tour:** its text is `tour_text` in `viewer.blood`. When you add, move or rename a control in the window, update the step that explains it, and add each new `Nav` to `responds` if a step needs it. `draw_tour` hangs the card from the section it explains, so keep the card free of fixed coordinates.
 - **Tooltips:** draw a new window button with `press`, or with `note_hover` and `tip` in a row, and give its `Nav` a text in `hint` in `viewer.blood`. Texts in the right column must fit in `RAIL`, 316 points.
 - **First steps:** an installed program has no repository beside it, so its messages must not point to `examples/`, the README or `docs/`. `guide.blood` holds the built-in example and the GitHub commands; in that text, indent commands only. After a change to the example files or the import, replace `EXAMPLE` with the new output of `actions`. The version is in both `package.blood` and `main.blood`.

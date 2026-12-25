@@ -18,10 +18,20 @@ priv struct Step { task: str, attempt: u64, start: u64, end: u64, ending: str, r
 @derive(std.Json)
 priv struct Explanation { passed: bool, finish: u64, floor: u64, spent: u64, wasted: u64, summary: str, steps: Vec<Step> }
 
+/// What one job does to all tries. `fails` counts failing tries in which it fails for
+/// good, and `decides` passing tries in which it decides the finish. `time` is its
+/// average part of the finish time, and `waiting` the part of that without a runner.
+@derive(std.Json)
+priv struct Suspect { task: str, fails: u64, no_runner: u64, timeouts: u64, decides: u64, time: u64, waiting: u64 }
+
+/// `cancelled` and `over_budget` count the failing tries in which no job fails for good.
+@derive(std.Json)
+priv struct FixFirst { summary: Vec<str>, cancelled: u64, over_budget: u64, jobs: Vec<Suspect> }
+
 /// Estimated odds, now and at every pool size worth trying. Each `passed` is a
 /// count out of `tries`.
 @derive(std.Json)
-priv struct Forecast { tries: u64, runs: u64, current: Odds, best: Odds, sizes: Vec<Odds>, failing_seeds: Vec<u64> }
+priv struct Forecast { tries: u64, runs: u64, current: Odds, best: Odds, sizes: Vec<Odds>, failing_seeds: Vec<u64>, fix_first: FixFirst }
 
 priv fn explain(t: Trace) -> Explanation {
     let s = study(t)
@@ -35,11 +45,22 @@ priv fn explain(t: Trace) -> Explanation {
         summary: headline(t, s), steps: move steps }
 }
 
+priv fn fix_first(f: Flow, all: Focus) -> FixFirst {
+    let jobs: Vec<Suspect> = []
+    let passed = std.num.max(all.passed, 1)
+    for i in 0..all.tasks.len() {
+        let one = all.tasks[i]
+        jobs.push(Suspect { task: f.tasks[i].id.clone(), fails: one.failed, no_runner: one.no_runner, timeouts: one.timed_out,
+            decides: one.decided, time: one.held / passed, waiting: one.waited / passed })
+    }
+    FixFirst { summary: fix_lines(f, all), cancelled: all.cancelled, over_budget: all.over_budget, jobs: move jobs }
+}
+
 priv fn forecast(f: Flow) -> Forecast needs { std.tasks.Tasks } {
     let map = atlas(f, VERSION)
-    let all = tries(f, VERSION)
+    let (all, focus) = survey(f, VERSION)
     Forecast { tries: TRIES, runs: map.cells.len() * TRIES, current: odds(f, all), best: map.cells[map.best],
-        sizes: map.cells.clone(), failing_seeds: failing_seeds(all) }
+        sizes: map.cells.clone(), failing_seeds: failing_seeds(all), fix_first: fix_first(f, focus) }
 }
 
 priv fn handle(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.tasks.Tasks } fails { mcp.Error } {
@@ -71,7 +92,7 @@ pub fn serve() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
             mcp.Tool.new("validate", "Check an inline workflow.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("simulate", "Return a deterministic simulated trace.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("explain", "Simulate an inline workflow and list the attempts that decided its finish time, with the reason each one started when it did.", mcp.Schema.parse(flow_schema())?),
-            mcp.Tool.new("forecast", "Simulate an inline workflow with 1000 seeds at every useful worker count and capacity. Returns pass counts out of 1000, finish ticks, the smallest best pool and the first 20 failing seeds. Pass rates are estimates, usually within 3 points for the simulated model.", mcp.Schema.parse(flow_schema())?),
+            mcp.Tool.new("forecast", "Simulate an inline workflow with 1000 seeds at every useful worker count and capacity. Returns pass counts out of 1000, finish ticks, the smallest best pool, the first 20 failing seeds and fix_first: which job fails the most tries, and which takes the most time in passing ones. Pass rates are estimates, usually within 3 points for the simulated model.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("replay", "Check an inline trace, version 1, 2 or 3.", mcp.Schema.parse(trace_schema())?)
         ])?
         let config = mcp.Session.Config.new("dromograph", "0.1.0")

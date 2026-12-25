@@ -33,6 +33,9 @@ octo-org/shop · CI
 Based on run 1001 and its history, 2026-01-05, branch feature/search
 
 About 43% of simulated tries pass. Half of those finish within 6 min 13 s.
+Fix first: build fails in 62% of failing tries (no runner)
+Then: build takes 3 min 50 s of the average 8 min
+
 Shown: simulated try 0, failed after 15 min 11 s
 Slowest step: build got no runner in 15 min 1 s
 Shortest possible time 5 min 57 s
@@ -40,10 +43,23 @@ Shortest possible time 5 min 57 s
 What decided the finish time:
   0:00 to 0:10   changes #1   passed   started at once, then waited 3 s for a runner
   0:10 to 15:11   build #1   failed   needed changes #1, then got no runner in 15 min 1 s
+
+Over all 1000 simulated tries:
+  fails: share of the failing tries in which the job fails
+  decides: share of the passing tries in which it decides the finish time
+  time: its average part of that finish time
+
+  fails   decides     time   job
+      -      100%     0:09   changes
+    62%      100%     3:50   build
+    61%         -        -   Test on windows-latest
+      -      100%     3:26   Browser tests
+      -      100%     0:34   publish / upload
 ```
 
 - The pass rate covers 1,000 simulated tries. In each try, every job repeats one of its recorded attempts.
-- `Shown` is one of those tries. The slowest step and the list at the end describe only that try. `#1` is the first attempt of a job.
+- `Fix first` names the job that fails the most tries, and why. `Then` names the job that takes the most time in the tries that pass. Both cover all 1,000 tries, and so does the table at the end.
+- `Shown` is one of those tries. The slowest step and the list below it describe only that try. `#1` is the first attempt of a job.
 - The shortest possible time is for a run in which every job passes the first time, as fast as it ever did, and waits only for the jobs it needs.
 
 ## Use your own runs
@@ -63,12 +79,12 @@ This is the only command that uses the network. It only reads from GitHub, and `
 
 | What you see | What to do |
 | --- | --- |
+| `Fix first` and `Then` | Start with these jobs. `no runner` means that the job failed because it waited too long for a runner, not because of its code |
 | A long amber dotted line: the job was ready, but waited for a runner or a worker | Look at your runners. Faster code does not shorten this wait |
 | A heavy line: the job decided the finish time of this try | Make this job faster first. A faster job on a thin line usually does not make this try end sooner |
-| A job that is red in many tries | Fix its temporary failures first, because they lower the pass rate |
 | Fewer workers with the same pass rate and times | You probably do not need that many jobs at the same time |
 
-Look at more than one try before you decide, because another job can be the slowest in the next one. You can also [test a faster job](docs/reference.md#recorded-attempts) before you change the real workflow.
+The colored lines show one try, and another job can be the slowest in the next one. You can [test a faster job](docs/reference.md#recorded-attempts) before you change the real workflow.
 
 ## Main commands
 
@@ -77,7 +93,7 @@ Look at more than one try before you decide, because another job can be the slow
 | `dromograph github` | Lists your workflows, or reads the runs of one |
 | `dromograph gui FILE` | Opens a flow file in the window |
 | `dromograph tui FILE` | Opens it in the terminal |
-| `dromograph explain FILE` | Prints what decided the finish time |
+| `dromograph explain FILE` | Prints what to fix first, and what decided the finish time |
 | `dromograph tries FILE` | Compares pass rates and times for different numbers of workers |
 
 `dromograph help` prints all commands.

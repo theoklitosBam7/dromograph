@@ -5,6 +5,7 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 - [Commands](#commands)
 - [Viewing runs](#viewing-runs)
 - [Tries and pool sizes](#tries-and-pool-sizes)
+- [What to fix first](#what-to-fix-first)
 - [GitHub Actions import](#github-actions-import)
 - [Flow files](#flow-files)
 - [Trace output policy](#trace-output-policy)
@@ -19,7 +20,7 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 | Command | Result |
 | --- | --- |
 | `run FLOW [TRACE]` | Prints the events. With a second path, also saves a trace to that new file |
-| `explain RUN` | Prints the attempts that decided the finish time, and why each one started when it did |
+| `explain RUN` | Prints [what to fix first](#what-to-fix-first), then the attempts that decided the finish time, and why each one started when it did |
 | `tries RUN` | Simulates 1,000 tries for each pool size, and prints pass rates and finish times |
 | `tui RUN...` | Opens one or more runs in the terminal viewer |
 | `gui RUN...` | Opens one or more runs in the macOS window |
@@ -43,7 +44,7 @@ Error messages go to stderr, so redirected output never contains them. They name
 
 The Tour button or `?` starts five short steps that explain the run in the window. The left and right arrows move between the steps, and `Esc` ends the tour. Only the highlighted controls respond until then. Changes you make in the last two steps stay as a what-if.
 
-Both viewers open with the same lines as `explain`. A file that is not from GitHub Actions has no repository, so its file name is the title. Its times are in ticks, such as `t+34` for a point in time. An imported run uses hours, minutes and seconds.
+Both viewers open with the same lines as `explain`. A terminal with fewer than 28 rows leaves out the `Then` line, which you can see with `f`. A file that is not from GitHub Actions has no repository, so its file name is the title. Its times are in ticks, such as `t+34` for a point in time. An imported run uses hours, minutes and seconds.
 
 Below that, the viewers draw one lane per task on the simulated clock:
 
@@ -90,6 +91,19 @@ A pass rate is an estimate. For 95 of every 100 workflows it is within about 3 p
 The model assumes that failures are independent. Real failures often have a shared cause, such as a network outage, so a real pass rate can differ even if every `fail_pct` is correct.
 
 On a 10-core Apple Silicon Mac, the 40,000 simulations for `examples/release.json` take about 10 ms, or 55 ms with `BLOOD_THREADS=1`. The output is identical.
+
+## What to fix first
+
+`explain`, both viewers and the MCP tool `forecast` summarize all 1,000 tries in two lines:
+
+- **Fix first** names the job that fails in the most failing tries. A failure that a retry repairs does not count. The reason `no runner` or `timeout` appears if it explains more than half of those failures. If most failing tries end at the `cancel` time or run out of budget, the line says that instead.
+- **Then** names the job that takes the most time in the tries that pass. It counts only time that decided the finish, together with waits for a runner and retries. The average is over all passing tries, so it can differ from the time within which half of them finish.
+
+If every try passes, `Fix first` names the slowest job. If none pass, there is no `Then` line.
+
+`explain` ends with a table of the jobs that fail a try or decide a finish time. Several jobs can fail in the same try, so the `fails` column can add up to more than 100%. The times add up to the average finish time, apart from rounding. In the window, and in a terminal with at least 28 rows, a line below the chart gives the same counts for the job at the cursor.
+
+The table shows where time and failures are, not what a change saves. When you make the slowest job faster, another job can take its place. Test the change in the flow file before you make it.
 
 ## GitHub Actions import
 
@@ -228,7 +242,7 @@ Use a directory you trust. This does not protect against hostile changes to the 
 | `validate` | A workflow | Whether the workflow is valid |
 | `simulate` | A workflow | The complete trace |
 | `explain` | A workflow | The attempts that decided the finish time, with reasons |
-| `forecast` | A workflow | Pass counts out of 1,000 and finish times for each pool size, the best size, and the seeds of the first 20 tries that fail now |
+| `forecast` | A workflow | Pass counts out of 1,000 and finish times for each pool size, the best size, the seeds of the first 20 tries that fail now, and [what to fix first](#what-to-fix-first) with the counts for each job |
 | `replay` | A trace | Whether the trace replays |
 
 The arguments object is the content of a [flow file](#flow-files) or a trace. Results contain `structuredContent` and the same data as JSON text.

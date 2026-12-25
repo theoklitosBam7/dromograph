@@ -67,3 +67,62 @@ test "limits near the integer maximum do not overflow" {
         assert a.cells[a.best].mean_cost == std.u64.MAX
     }
 }
+
+test "the summary blames the task that fails and splits the finish time" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // From the version 1 draws above: `b` fails 140 tries, and 410 of the 860 others retry it.
+        let f = flaky()
+        let (all, focus) = survey(f, 1)
+        assert odds(f, all).passed == 860 && focus.passed == 860 && focus.cancelled + focus.over_budget == 0
+        assert focus.tasks[0].failed == 0 && focus.tasks[1].failed == 140 && focus.tasks[2].failed == 0
+        // One worker runs 4, then 3 or 6, then 1 tick. A retry counts once in `decided`.
+        assert focus.tasks[0].held == 860 * 4 && focus.tasks[1].held == 860 * 3 + 410 * 3 && focus.tasks[2].held == 860
+        assert focus.tasks[1].decided == 860 && focus.time == 8110
+        assert fix_lines(f, focus) == ["Fix first: b fails in all failing tries", "Then: b takes 4 ticks of the average 9 ticks"]
+    }
+}
+
+test "the summary accounts for every try and every tick" {
+    provide { std.tasks.Tasks.Deterministic } {
+        for seed in 0..12 {
+            let f = if seed % 2 == 0 { varied(seed) } else { recorded(seed) }
+            let (all, focus) = survey(f, VERSION)
+            let failed: u64 = 0
+            let held: u64 = 0
+            for one in focus.tasks {
+                failed += one.failed
+                held += one.held
+                assert one.no_runner + one.timed_out <= one.failed && one.waited <= one.held
+            }
+            assert focus.passed == odds(f, all).passed && held == focus.time
+            // More than one task can fail in a try.
+            assert failed + focus.cancelled + focus.over_budget >= TRIES - focus.passed
+        }
+    }
+}
+
+priv fn first_fix(f: Flow, room: u64 = std.u64.MAX) -> str {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (_, focus) = survey(f, VERSION)
+        fix_lines(f, focus, room)[0].clone()
+    }
+}
+
+test "the summary names the reason and the limits of the flow" {
+    let f = Flow { seed: 0, workers: 1, capacity: 1, budget: 9, cancel: 0, tasks: [
+        Job { history: [Recorded { wait: 900, run: 0, passed: false }], ..job("mac with a long name", 1) }
+    ] }
+    assert first_fix(f) == "Fix first: mac with a long name fails in all failing tries (no runner)"
+    assert first_fix(f, 64) == "Fix first: mac wi..g name fails in all failing tries (no runner)"
+    f.tasks[0].history = [Recorded { wait: 9, run: 1, passed: true }]
+    assert first_fix(f) == "Fix first: mac with a long name takes 10 ticks of the average 10 ticks (mostly no runner)"
+    f.tasks[0].timeout = 1
+    f.tasks[0].history = []
+    f.tasks[0].ticks = 5
+    assert first_fix(f) == "Fix first: mac with a long name fails in all failing tries (timeout)"
+    f.tasks[0].timeout = 5
+    f.cancel = 3
+    assert first_fix(f) == "Fix first: all failing tries reach the cancel time t+3"
+    f.budget = 0
+    assert first_fix(f) == "Fix first: the budget runs out in all failing tries"
+}

@@ -15,7 +15,7 @@ priv const USAGE: str = """
 
       gui RUN...          open the macOS viewer
       tui RUN...          open the terminal viewer
-      explain RUN         show what decided the finish time, and why
+      explain RUN         show what to fix first, and what decided the finish time
       tries RUN           simulate 1000 tries for each pool size and show how often they pass
       github              list the workflows of the repository you are in
       github NAME [FILE]  read the recent runs of that workflow with gh, and open the
@@ -214,11 +214,12 @@ priv fn print_title(t: Trace, file: str) needs { std.sys.Stdio } fails { std.sys
 
 priv fn report(kind: str, t: Trace, file: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     if kind == "explain" {
-        let now = odds(t.flow, tries(t.flow, t.version))
+        let (all, focus) = survey(t.flow, t.version)
+        let now = odds(t.flow, all)
         print_title(t, file)?
         std.sys.Stdio.write_out("${pass_sentence(now)} ${finish_sentence(t.flow, now)}".trim())?
         if t.version == 1 { std.sys.Stdio.write_out("\nThis old trace has correlated failures, so that rate can mislead.")? }
-        std.sys.Stdio.write_out("\n${explanation(t, study(t))}")?
+        std.sys.Stdio.write_out("\n${std.text.join(fix_lines(t.flow, focus), "\n")}\n\n${explanation(t, study(t))}\n${blame_table(t.flow, focus)}")?
         return 0
     }
     if kind == "tries" {

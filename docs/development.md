@@ -14,7 +14,7 @@ The source is in `src/`, with the Blood tests beside it. The smoke tests are in 
 | `trace.blood` | The trace format, its versions and replay |
 | `publish.blood` | Safe trace writes |
 | `insight.blood` | Attempts, waits and the chain that decided the finish time |
-| `tries.blood` | The sweep over tries and pool sizes |
+| `tries.blood` | The sweep over tries and pool sizes, and what to fix first |
 | `viewer.blood` | State, what-ifs, playback, wording and colors for both viewers |
 | `terminal.blood`, `desktop.blood` | Layout and input for each viewer |
 | `actions.blood` | The GitHub Actions import |
@@ -51,6 +51,7 @@ Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keep
 | An 11-state abstract model | Both completion orders and cancellation around a task with two dependencies |
 | 400 sampled histories with recorded attempts | The same rules when attempts wait for a runner, fail, or get no runner |
 | 800 sampled histories, half with recorded attempts | The deciding chain covers every tick from zero to the finish |
+| Summary of what to fix first | Exact failures, times and lines for one workflow with the version 1 draw, each reason in the text, and for 12 sampled workflows that every try and every tick is counted. The smoke tests count the failures of two workflows separately |
 | Timelines worked out by hand | Every event for a recorded pass, failure, missing runner, timeout and cancelled wait |
 | Exact probabilities | Pass rates within 4.5 points for three independent tasks and for one task with a retry |
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |

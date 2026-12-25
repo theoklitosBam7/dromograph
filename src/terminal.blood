@@ -139,7 +139,8 @@ priv fn draw_chart(s: Viewer, mut v: tui.View<Nav>, width: u64, rows: u64) {
         v.span(ruler, pen(VEIN, true))
         if ruler.len() + end.len() < columns { v.span(pad(end, columns - ruler.len()), pen(FAINT)) }
     }
-    let (first, last) = visible_tasks(s, rows)
+    // The row for the task range is free if one more lane shows every task.
+    let (first, last) = visible_tasks(s, if f.tasks.len() == rows + 1 { rows + 1 } else { rows })
     let current = r.trace.events[s.cursor].task
     for i in first..last {
         let state = status(s, i)
@@ -236,6 +237,9 @@ pub fn draw_terminal(s: Viewer, mut v: tui.View<Nav>) {
     let f = r.trace.flow
     let from = origin(f)
     let units = if only_time(f) { "" } else { "   units ${f.capacity}" }
+    let fixes = fix_lines(f, r.focus, width)
+    // A small screen keeps its lanes and shows only the first line, except among all tries.
+    let tall = height >= 28
     v.col(tui.Box { padding: .x(1), background: tui.Color.hex(SOOT), width: .Fill, height: .Fill }) { mut v =>
         v.rich() { mut v =>
             v.span("DROMOGRAPH   ", pen(ARTERY, true))
@@ -246,11 +250,12 @@ pub fn draw_terminal(s: Viewer, mut v: tui.View<Nav>) {
             v.span("${pass_headline(s)} ", pen(BONE, true))
             v.span(finish_line(s), pen(ASH))
         }
+        for i in 0..fixes.len() { if i == 0 || tall || s.show_tries { v.text(fixes[i], inked(BONE)) } }
         v.rich() { mut v =>
             v.span(showing(s), pen(if r.study.passed { BONE } else { ARTERY }))
             v.span("   event ${s.cursor + 1}/${r.trace.events.len()}", pen(ASH))
         }
-        v.text(slowest_step(r.trace, r.study), inked(BONE))
+        if !s.show_tries { v.text(slowest_step(r.trace, r.study), inked(BONE)) }
         v.text(if r.base.is_some() { changes(s) } else { best_case(r.trace, r.study) }, inked(if r.base.is_some() { VEIN } else { ASH }))
         if s.show_tries {
             draw_tries(s, mut v)
@@ -258,12 +263,13 @@ pub fn draw_terminal(s: Viewer, mut v: tui.View<Nav>) {
             v.text("workers ${f.workers}$units   try ${f.seed}", inked(BONE))
         } else {
             // An import has one more line above the chart and three fewer around it.
-            draw_chart(s, mut v, width, std.num.max(height.saturating_sub(if only_time(f) { 17 } else if from.is_empty() { 19 } else { 20 }), 3))
+            draw_chart(s, mut v, width, std.num.max(height.saturating_sub((if only_time(f) { 18 } else if from.is_empty() { 20 } else { 21 }) + if tall { 2 } else { 0 }), 3))
             v.text(" ")
             // Leave room for the time, the attempt and the state.
             v.text_untrusted(event_line(s, std.num.max(width.saturating_sub(30), 32)), inked(BONE, true))
             v.text_untrusted(diagnosis(s), inked(BONE))
             for info in details(s) { v.text_untrusted(info, inked(ASH)) }
+            if tall { v.text(task_line(s), inked(ASH)) }
             v.row() { mut v =>
                 v.box(tui.Box { min_width: 13 }) { mut v => v.text("decided by", inked(ASH)) }
                 v.text_untrusted(chain_text(s), tui.TextOptions { foreground: tui.Color.hex(BONE), cut: .Left })

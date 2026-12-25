@@ -356,8 +356,9 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
     let failed = v.style(ui.Style { font: mono, color: .Some(color(ARTERY)) })
     let from = origin(r.trace.flow)
     let finish = finish_line(s)
+    let fixes = fix_lines(r.trace.flow, r.focus)
     let width = v.width() - 2.0 * MARGIN - RAIL - 32.0
-    let room = std.num.max(v.height() - TOP - MARGIN - 330.0, 160.0)
+    let room = std.num.max(v.height() - TOP - MARGIN - 336.0 - 20.0 * fixes.len().to_f32(), 160.0)
     let paper = std.num.min(room, waves(s) + 12.0 + LANE_MAX * r.trace.flow.tasks.len().to_f32())
     v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
         v.key(.Left, ui.Mods {}, if s.tour > 0 { .TourBack } else { .Back })
@@ -380,6 +381,7 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
                         v.text("title", pass_headline(s), verdict)
                         v.describe_heading()
                         if !finish.is_empty() { v.text("finish", finish, looks.quiet) }
+                        for i in 0..fixes.len() { v.text("fix$i", fixes[i], looks.body) }
                     }
                     if s.tour == 1 { draw_tour(s, mut v, looks, false) }
                 }
@@ -414,6 +416,7 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
                     v.text("diagnosis", diagnosis(s), looks.body)
                     let info = details(s)
                     for i in 0..info.len() { v.text("detail$i", info[i], looks.quiet) }
+                    v.text("task", task_line(s), looks.quiet)
                     v.text("chain", "Decided by  ${chain_text(s)}", looks.body)
                 }
             }

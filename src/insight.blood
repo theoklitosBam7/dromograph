@@ -100,9 +100,11 @@ priv fn begin(t: Trace, deps: Vec<u64>, spans: Vec<Span>, latest: Vec<Option<u64
         ending: .Cancelled, cause, after, critical: false }
 }
 
-pub fn study(t: Trace) -> Study {
+pub fn study(t: Trace) -> Study { study_with(t, dependencies(t.flow), longest_path(t.flow)) }
+
+/// `deps` and `floor` are the same for every try of a flow, so many tries can share them.
+pub fn study_with(t: Trace, deps: Vec<Vec<u64>>, floor: u64) -> Study {
     let n = t.flow.tasks.len()
-    let deps = dependencies(t.flow)
     let spans: Vec<Span> = []
     let latest = Vec.filled<Option<u64>>(n, .None)
     let passes: u64 = 0
@@ -154,7 +156,7 @@ pub fn study(t: Trace) -> Study {
     }
     chain.reverse()
     let last = t.events[t.events.len() - 1]
-    Study { spans: move spans, chain: move chain, finish: last.tick, floor: longest_path(t.flow),
+    Study { spans: move spans, chain: move chain, finish: last.tick, floor,
         spent: last.spent, wasted, passed: passes == n }
 }
 

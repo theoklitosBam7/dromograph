@@ -3,7 +3,7 @@ namespace dromograph
 /// One run ready to view: the verified trace and everything derived from it.
 /// `base` is set on a what-if and names the run it started from. `file` is the name of
 /// the opened file.
-pub struct Reading { file: str, trace: Trace, study: Study, tries: Vec<Try>, base: Option<u64> }
+pub struct Reading { file: str, trace: Trace, study: Study, tries: Vec<Try>, focus: Focus, base: Option<u64> }
 
 /// `readings` holds the opened runs and at most one what-if, which is always last.
 /// Opened runs never change. `tour` is the step of the tour on screen, or 0 without one.
@@ -30,8 +30,8 @@ pub enum Nav {
 
 priv fn read(file: str, move t: Trace, base: Option<u64>) -> Reading needs { std.tasks.Tasks } {
     let found = study(t)
-    let all = tries(t.flow, t.version)
-    Reading { file: file.clone(), trace: move t, study: move found, tries: move all, base }
+    let (all, focus) = survey(t.flow, t.version)
+    Reading { file: file.clone(), trace: move t, study: move found, tries: move all, focus: move focus, base }
 }
 
 /// `files` names the file of each run.
@@ -393,6 +393,13 @@ pub fn finish_line(s: Viewer) -> str {
     finish_sentence(r.trace.flow, odds(r.trace.flow, r.tries))
 }
 
+/// How often the task at the cursor fails a try or decides its finish, over all tries.
+pub fn task_line(s: Viewer) -> str {
+    let r = s.readings[s.selected]
+    let one = r.focus.tasks[r.trace.events[s.cursor].task]
+    "in $TRIES tries: fails ${one.failed} of ${TRIES - r.focus.passed} that fail, decides the finish of ${one.decided} of ${r.focus.passed} that pass"
+}
+
 /// What a control does when you press it now, for its tooltip. Empty if it does nothing.
 pub fn hint(s: Viewer, msg: Nav) -> str {
     if !responds(s, msg) { return "" }
@@ -443,12 +450,13 @@ pub fn tour_text(s: Viewer) -> Vec<str> {
         1 => [
             "How often does it pass?",
             "The top line names the workflow. Dromograph simulated it $TRIES times. Nothing ran for real.",
-            "The large line says how many of those tries pass."
+            "The large line says how many of those tries pass.",
+            "The lines below it say what to fix first, over all tries."
         ]
         2 => [
             "What happened in one try?",
             "These lines describe try ${f.seed}, one of the $TRIES.",
-            "The slowest step is a good place to look first."
+            "The slowest step is about this try only."
         ]
         3 => {
             let lines: Vec<str> = [
