@@ -3,10 +3,9 @@ namespace dromograph
 priv const USAGE: str = """
     dromograph: see why a workflow took so long, how often it passes, and what a change does
 
-    Start with a finished GitHub Actions run. The README shows how to save the two files:
+    Look at your own GitHub Actions runs, from a clone of your repository:
 
-      dromograph actions ci.yml jobs.json > flow.json
-      dromograph gui flow.json
+      dromograph github
 
     Or open an example:
 
@@ -18,8 +17,12 @@ priv const USAGE: str = """
       tui RUN...          open the terminal viewer
       explain RUN         show what decided the finish time, and why
       tries RUN           simulate 1000 tries for each pool size and show how often they pass
+      github              list the workflows of the repository you are in
+      github NAME [FILE]  read the recent runs of that workflow with gh, and open the
+                          window; with FILE, save a flow file there instead.
+                          NAME can also be the ID of a run, to choose it yourself
       actions WORKFLOW JOBS [HISTORY...]
-                          print a workflow file made from a finished GitHub Actions run;
+                          print a flow file made from a finished GitHub Actions run;
                           job lists of more runs add recorded waits and failures
       run FLOW [TRACE]    simulate and print the events; save a trace to a new file
       replay TRACE        check a saved trace and print its events
@@ -28,7 +31,9 @@ priv const USAGE: str = """
       pi FILE | codex FILE
                           list event categories from a sanitized session
 
-    RUN is a saved trace or a workflow file. Everything is simulated and offline.
+    FLOW is a flow file: JSON that describes a workflow, as github writes it.
+    RUN is a flow file or a saved trace. Workflows are simulated and never run.
+    Only github uses the network, through gh, and only to read.
 
     """
 
@@ -50,7 +55,7 @@ priv fn wrong_file(path: str, raw: str, problem: std.json.Bad) -> str {
     }
     let place = problem.location(std.bytes.of_str(raw))
     let field = if problem.path() is .Some(at) { "field ${shorten(clean(at), 100)}, " } else { "" }
-    "$name is not a workflow file or a saved trace. Line ${place.line}: ${field}expected ${problem.expected}."
+    "$name is not a flow file or a saved trace. Line ${place.line}: ${field}expected ${problem.expected}."
 }
 
 priv fn read_flow(path: str, raw: str) -> Trace needs { std.tasks.Tasks } fails { Refusal } {
@@ -73,7 +78,7 @@ priv fn read_trace(path: str, raw: str) -> Trace needs { std.tasks.Tasks } fails
     move saved
 }
 
-// A workflow file is simulated. A trace must replay exactly.
+// A flow file is simulated. A trace must replay exactly.
 priv fn open_run(path: str) -> Trace needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
     let raw = read_file(path)?
     if raw.contains("\"events\"") { return read_trace(path, raw)? }
@@ -90,7 +95,8 @@ priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, ui.WindowHost } fails { std.sys.IoError, std.json.Bad, Refusal } {
+priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, ui.WindowHost } fails { std.sys.IoError, std.json.Bad, Refusal } {
+    if !a.is_empty() && a[0] == "github" && a.len() <= 3 { return github(a)? }
     if a.len() == 1 {
         if a[0] == "mcp" { return serve() }
         if a[0] == "help" || a[0] == "--help" || a[0] == "-h" {
@@ -124,7 +130,7 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
         "pi" | "codex" => std.sys.Stdio.write_out(inspect(a[0], read_file(a[1])?)?)?
         "run" => {
             let t = read_flow(a[1], read_file(a[1])?)?
-            if a.len() == 3 && !publish(a[2], t)? {
+            if a.len() == 3 && !publish(a[2], std.json.encode(t))? {
                 return refuse("Cannot publish trace. Choose a new writable path (existing, busy or unsupported destination).")
             }
             print_events(t)?
@@ -136,13 +142,41 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     0
 }
 
-// Only the workflow goes to stdout, so that it can be redirected to a file.
-priv fn actions(workflow: str, listing: str, history: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let found = import_actions(workflow, listing, history) catch { Refusal { message } => return refuse(message) }
+priv fn imported(workflow: str, listing: str, history: Vec<str>) -> Flow needs { std.sys.Stdio } fails { Refusal } {
+    let found = import_actions(workflow, listing, history)?
     if !found.table.is_empty() { std.sys.Stdio.eprintln(found.table) }
     for warning in found.warnings { std.sys.Stdio.eprintln("Warning: $warning") }
-    std.sys.Stdio.write_out(flow_text(found.flow))?
+    move found.flow
+}
+
+// Only the workflow goes to stdout, so that it can be redirected to a file.
+priv fn actions(workflow: str, listing: str, history: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, Refusal } {
+    std.sys.Stdio.write_out(flow_text(imported(workflow, listing, history)?))?
     0
+}
+
+// List the workflows, or import one and open it. Given a file, save it there instead.
+priv fn github(a: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError, Refusal } {
+    if a.len() == 1 {
+        let names = workflow_names()?
+        if names.is_empty() { return refuse("This repository has no workflows.") }
+        for name in names { std.sys.Stdio.write_out("$name\n")? }
+        std.sys.Stdio.eprintln("\nTo look at one, run: dromograph github \"NAME\"")
+        return 0
+    }
+    let taken = "Choose a new file in a directory you can write to."
+    if a.len() == 3 && std.sys.Fs.exists(a[2])? { return refuse("${clean(a[2])} exists. $taken") }
+    let found = download(a[1])?
+    let flow = imported(found.workflow, found.jobs, found.history)?
+    let path = if a.len() == 3 { a[2].clone() } else { std.path.join(std.sys.temp_dir(), "dromograph-${found.run}-${std.sys.Process.pid()}.json") }
+    if !publish(path, flow_text(flow))? { return refuse("Cannot save ${clean(path)}. $taken") }
+    std.sys.Stdio.eprintln("\nSaved ${clean(path)}. It names your repository, branch and jobs, so check it before you share it.")
+    if a.len() == 3 {
+        std.sys.Stdio.eprintln("To open it, run: dromograph gui \"${clean(path)}\"")
+        return 0
+    }
+    std.sys.Stdio.eprintln("That file is temporary. To keep one, add a file name to the command.")
+    desktop(Viewer.open([open_run(path)?], [file_name(path)]))
 }
 
 priv fn print_events(t: Trace) needs { std.sys.Stdio } fails { std.sys.IoError } {

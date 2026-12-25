@@ -2,7 +2,7 @@
 
 Dromograph simulates workflows to explain how long they take and how often they pass. It is also a showcase for the Blood language, so prefer Blood's own packages and effects over outside tools.
 
-Everything is **simulated** and offline: a workflow never runs a command, an agent or a network request. Label results as simulated wherever a user sees them.
+Everything is **simulated**: a workflow never runs a command, an agent or a network request. The program is offline except for `dromograph github`. Label results as simulated wherever a user sees them.
 
 ## Blood
 
@@ -26,11 +26,13 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 
 **Limits.** Costs, units and budgets may be close to the `u64` maximum. Divide before multiplying, or use saturating arithmetic.
 
+**Network.** Only `github.blood` starts a program, and only through `ask`: `gh`, with a fixed set of reads, each argument on its own, a time limit and a size limit. The user must ask for it with `dromograph github`. Leave the sign-in to `gh`. `std.sys.Process` stays out of the `needs` of everything else except `cli` and `github` in `main.blood`, above all `serve`, because an agent controls the MCP input.
+
 ## Where changes reach
 
 - **Workflow or trace fields:** `protocol.blood` holds hand-written JSON schemas. Update them with the structs in `model.blood` and `trace.blood`.
 - **Viewers:** put state, wording and colors in `viewer.blood`, and only layout in `terminal.blood` and `desktop.blood`. Give each terminal color a matching shape or word, because `NO_COLOR` removes the color.
-- **Words on screen:** the reader is new to Dromograph. Say "try" where the code says `seed`, and put the title, origin and pass rate first in both viewers, `explain` and `tries`. Write every time with `at_time`, `duration` or `cell_time` from `model.blood`, which give clock times for a flow with a `source` and ticks for any other. Show units, costs and the budget only when `only_time` is false.
+- **Words on screen:** the reader is new to Dromograph. Say "try" where the code says `seed`. A "flow file" is Dromograph's JSON and a "workflow file" is GitHub's YAML, in messages and docs alike. Put the title, origin and pass rate first in both viewers, `explain` and `tries`. Write every time with `at_time`, `duration` or `cell_time` from `model.blood`, which give clock times for a flow with a `source` and ticks for any other. Show units, costs and the budget only when `only_time` is false.
 - **Tour:** its text is `tour_text` in `viewer.blood`. When you add, move or rename a control in the window, update the step that explains it, and add each new `Nav` to `responds` if a step needs it. `draw_tour` hangs the card from the section it explains, so keep the card free of fixed coordinates.
 - **Tooltips:** draw a new window button with `press`, or with `note_hover` and `tip` in a row, and give its `Nav` a text in `hint` in `viewer.blood`. Texts in the right column must fit in `RAIL`, 316 points.
 - **Desktop chart:** draw with `paint_rect` and `paint_text`. `v.canvas` drops everything past 256 strokes, and a 128-task run needs more.

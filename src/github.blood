@@ -1,0 +1,113 @@
+namespace dromograph
+
+// The only file that starts a program or uses the network. It runs `gh`, which owns
+// the sign-in, and only to read. The user starts it with `dromograph github`.
+
+priv const REPLY_MAX: u64 = 8388608
+priv const REPLY_NS: u64 = 60000000000
+priv const RUNS_API: str = "repos/{owner}/{repo}/actions/runs"
+
+@derive(std.Json)
+priv struct Listed { name: str, path: str }
+
+@derive(std.Json, Copy)
+priv struct Candidate { databaseId: u64, attempt: u64 }
+
+@derive(std.Json)
+priv struct Commit { path: str, head_sha: str, workflow_id: u64 }
+
+/// One finished run and its history, as `import_actions` takes them.
+pub struct Download { run: u64, workflow: str, jobs: str, history: Vec<str> }
+
+// The program gets each argument as it is, because no shell reads them.
+priv fn ask(args: Vec<str>) -> std.Result<str, Refusal> needs { std.sys.Process } {
+    let call = std.sys.command("gh")
+    for one in args { std.sys.arg(mut call, one) }
+    std.sys.timeout(mut call, REPLY_NS)
+    let reply = std.sys.run_bytes(call, REPLY_MAX) catch {
+        std.sys.IoError { kind, .. } => return .Err(Refusal { message: match kind {
+            .NotFound => "This command needs gh. Install it from https://cli.github.com, then run: gh auth login"
+            .TimedOut => "gh did not answer in 60 seconds. Check your connection and try again."
+            _ => "Cannot run gh."
+        } })
+    }
+    if reply.truncated { return .Err(Refusal { message: "GitHub sent more than 8 MB for one request, so Dromograph stopped." }) }
+    let done = reply.status is .Code { code: 0 }
+    let text = std.text.from_utf8(if done { reply.stdout } else { reply.stderr }) catch {
+        std.Malformed { .. } => return .Err(Refusal { message: "gh sent text that Dromograph cannot read." })
+    }
+    if done { return .Ok(text) }
+    let lines: Vec<str> = []
+    for one in text.lines() { if !one.trim().is_empty() && lines.len() < 6 { lines.push("  ${shorten(clean(one), 200)}") } }
+    if text.contains("not a git repository") { lines.push("Run this in a clone of your GitHub repository.") }
+    if text.contains("HTTP 404") { lines.push("Check the run ID, and that you are in a clone of its repository.") }
+    .Err(Refusal { message: "gh could not read from GitHub:\n${std.text.join(lines, "\n")}" })
+}
+
+priv fn gh_text(args: Vec<str>) -> str needs { std.sys.Process } fails { Refusal } {
+    match move ask(args) {
+        .Ok(text) => text
+        .Err(problem) => fail problem
+    }
+}
+
+priv fn unexpected() -> Refusal { Refusal { message: "gh gave an answer that Dromograph does not know. Update gh and try again." } }
+
+/// The names of the workflows in the repository of the current directory.
+pub fn workflow_names() -> Vec<str> needs { std.sys.Process } fails { Refusal } {
+    let reply = gh_text(["workflow", "list", "--limit", "100", "--json", "name,path"])?
+    let all = std.json.decode<Vec<Listed>>(reply) catch { std.json.Bad { .. } => fail unexpected() }
+    let names: Vec<str> = []
+    // GitHub's own workflows, such as Dependabot, have no file to read.
+    for one in all {
+        if !one.path.starts_with(".github/workflows/") { continue }
+        // gh takes the file name too, for a name that cannot be shown as it is.
+        names.push(if clean(one.name) == one.name { one.name.clone() } else { clean(one.path[18..]) })
+    }
+    move names
+}
+
+priv fn runs_of(name: str, status: str, limit: str) -> Vec<Candidate> needs { std.sys.Process } fails { Refusal } {
+    let reply = gh_text(["run", "list", "--workflow", name.clone(), "--status", status.clone(), "--limit", limit.clone(), "--json", "databaseId,attempt"])?
+    std.json.decode<Vec<Candidate>>(reply) catch { std.json.Bad { .. } => fail unexpected() }
+}
+
+// The newest run of a workflow that passed without a rerun.
+priv fn newest(name: str) -> u64 needs { std.sys.Process } fails { Refusal } {
+    let shown = clean(name)
+    if name.trim().is_empty() || name.starts_with("-") { fail Refusal { message: "\"$shown\" is not the name of a workflow or the ID of a run. To list the names, run: dromograph github" } }
+    for one in runs_of(name, "success", "100")? { if one.attempt == 1 { return one.databaseId } }
+    fail Refusal { message: "\"$shown\" has no recent run that passed without a rerun. To choose a run, find its ID with gh run list, then run: dromograph github ID" }
+}
+
+/// Read one run and up to 60 recent runs of the same workflow. `which` is the ID of
+/// the run, or the name of a workflow for its newest good run.
+pub fn download(which: str) -> Download needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Refusal } {
+    let id: Option<u64> = try std.num.parse_u64(which)
+    let run = if id is .Some(given) { given } else { newest(which)? }
+    let about = gh_text(["api", "--method", "GET", "$RUNS_API/$run"])?
+    let commit = std.json.decode<Commit>(about) catch { std.json.Bad { .. } => fail unexpected() }
+    let path = commit.path.split("@")[0]
+    if !path.starts_with(".github/workflows/") { fail Refusal { message: "The workflow of run $run has no file in the repository." } }
+    let place = "repos/{owner}/{repo}/contents/"
+    std.enc.push_percent(mut place, path, .Component)
+    place = place.replace("%2F", "/")
+    place.push("?ref=")
+    std.enc.push_percent(mut place, commit.head_sha, .Component)
+    let workflow = gh_text(["api", "--method", "GET", place, "-H", "Accept: application/vnd.github.raw"])?
+    // The import needs the times of one attempt, and a rerun can repeat only some jobs.
+    let jobs = gh_text(["api", "--method", "GET", "$RUNS_API/$run/attempts/1/jobs?per_page=100"])?
+
+    let finished = runs_of("${commit.workflow_id}", "completed", "60")?
+    std.sys.Stdio.eprintln("Reading run $run and the jobs of ${finished.len()} recent runs with gh...")
+    let calls: Vec<Vec<str>> = []
+    for one in finished { calls.push(["api", "--method", "GET", "$RUNS_API/${one.databaseId}/jobs?per_page=100&filter=all"]) }
+    let history: Vec<str> = []
+    for reply in move std.tasks.par_map_dynamic(calls, 1, ask) {
+        match move reply {
+            .Ok(text) => history.push(text)
+            .Err(problem) => fail problem
+        }
+    }
+    Download { run, workflow: move workflow, jobs: move jobs, history: move history }
+}

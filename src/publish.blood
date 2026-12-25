@@ -12,10 +12,11 @@ priv fn stage(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno
     std.os.link(tmp, path)?
 }
 
-pub fn publish(path: str, t: Trace) -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+/// Write a new file that only the user can read. False if the path exists or is busy.
+pub fn publish(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let .Some(guard) = std.sys.Fs.try_lock_path(path)? else { return false }
     defer std.sys.Fs.Lock.release(move guard)
-    match try stage(path, std.bytes.of_str(std.json.encode(t))) {
+    match try stage(path, std.bytes.of_str(text)) {
         .Ok(_) => true
         .Err(_) => false
     }

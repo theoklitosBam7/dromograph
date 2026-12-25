@@ -225,7 +225,7 @@ pub fn tries_report(t: Trace, a: Atlas, all: Vec<Try>) -> str {
     let now = odds(f, all)
     let result = "${pass_sentence(now)} ${finish_sentence(f, now)}\n".replace(" \n", "\n")
     result.push(if t.version == 1 {
-        "Failures in a version 1 trace are correlated, so these pass rates can mislead.\nRun tries on the workflow file for independent failures.\n"
+        "Failures in a version 1 trace are correlated, so these pass rates can mislead.\nRun tries on the flow file for independent failures.\n"
     } else { "Pass rates are estimates, usually within 3 points for this simulated model.\n" })
     if has_history(f) { result.push("Some tasks repeat recorded attempts. The rates are only as good as that history.\n") }
     result.push("\n$TRIES simulated tries for each of ${a.cells.len()} pool sizes:\n")
@@ -236,6 +236,6 @@ pub fn tries_report(t: Trace, a: Atlas, all: Vec<Try>) -> str {
     result.push(table(f, a, "Time within which 95% of passing tries finish", { o => if o.passed == 0 { "-" } else { cell_time(f, o.p95) } }))
     let failing = ""
     for seed in failing_seeds(all) { failing.push(" $seed") }
-    if !failing.is_empty() { result.push("\nFirst tries that fail with the current pool:$failing\nTo open one, set it as the seed in the workflow file, or go to it in a viewer.\n") }
+    if !failing.is_empty() { result.push("\nFirst tries that fail with the current pool:$failing\nTo open one, set it as the seed in the flow file, or go to it in a viewer.\n") }
     move result
 }

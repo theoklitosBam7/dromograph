@@ -6,6 +6,7 @@ import pty
 import select
 import struct
 import subprocess as sp
+import sys
 import tempfile
 import termios
 from pathlib import Path
@@ -52,15 +53,71 @@ with tempfile.TemporaryDirectory() as root:
     invalid.write_text(json.dumps(dict(json.loads(demo), workers=0)))
     binary = Path(root, "binary")
     binary.write_bytes(b"\xff")
-    for args, reason in [((), b"RUN is a saved trace"), ((source,), b"dromograph explain " + str(source).encode()),
+    for args, reason in [((), b"RUN is a flow file or a saved trace"), ((source,), b"dromograph explain " + str(source).encode()),
                          (("explain", "examples/actions-jobs.json"), b"dromograph actions WORKFLOW examples/actions-jobs.json"),
-                         (("gui", "examples/actions.yml"), b"dromograph actions examples/actions.yml JOBS"), (("unknown", source), b"RUN is a saved trace"),
+                         (("gui", "examples/actions.yml"), b"dromograph actions examples/actions.yml JOBS"), (("unknown", source), b"RUN is a flow file or a saved trace"),
                          (("run", root + "/missing"), b"/missing. Check that the file exists"),
-                         (("run", "README.md"), b"README.md is not a workflow file or a saved trace. Line 1"), (("run", binary), b"is not a text file"),
+                         (("run", "README.md"), b"README.md is not a flow file or a saved trace. Line 1"), (("run", binary), b"is not a text file"),
                          (("run", invalid), b"Invalid workflow"), (("explain", invalid), b"Invalid workflow")]:
         assert refused(cli(*args), reason), args
     helped = cli("--help")
-    assert helped.returncode == 0 and b"dromograph actions ci.yml jobs.json" in helped.stdout and helped.stderr == b""
+    assert helped.returncode == 0 and b"dromograph gui example" in helped.stdout and helped.stderr == b""
+    example = cli("actions", "examples/actions.yml", "examples/actions-jobs.json", "examples/actions-history.json")
+    # A stand-in for gh records each request and answers from the example files.
+    fake = Path(root, "fake")
+    fake.mkdir()
+    asked = Path(root, "asked")
+    Path(fake, "gh").write_text(f'''#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+a = sys.argv[1:]
+with open({str(asked)!r}, "a") as log: log.write(json.dumps(a) + "\\n")
+if os.environ.get("BROKEN"): sys.exit("HTTP 401: Bad\\x1b[31m credentials")
+files = Path({str(Path("examples").absolute())!r})
+runs = [{{"databaseId": 1003, "attempt": 2}}, {{"databaseId": 1001, "attempt": 1}}, {{"databaseId": 1002, "attempt": 2}}]
+if a[0] == "workflow":
+    print(json.dumps([{{"name": "CI", "path": ".github/workflows/my ci.yml"}}, {{"name": "Bot", "path": "dynamic/bot"}}]))
+elif a[0] == "run": print(json.dumps(runs[:1] if "Rerun" in a else runs[1:] if "completed" in a else runs))
+elif "runs/404" in a[3]: sys.exit("gh: Not Found (HTTP 404)")
+elif a[3].endswith("runs/1001"): print(json.dumps({{"path": ".github/workflows/my ci.yml", "head_sha": "abc123", "workflow_id": 55}}))
+elif "/contents/" in a[3]: print((files / "actions.yml").read_text())
+elif "runs/1002/" in a[3]: print((files / "actions-history.json").read_text())
+elif "runs/1001/" in a[3]: print((files / "actions-jobs.json").read_text())
+else: sys.exit("unknown request")
+''')
+    Path(fake, "gh").chmod(0o755)
+    github = lambda *args, **env: sp.run(["./dromograph", "github", *args], env={"PATH": str(fake), **env}, capture_output=True, timeout=20)
+    assert github().stdout == b"CI\n"
+    asked.unlink()
+    kept = Path(root, "kept.json")
+    hostile = "C$(touch x); `I`"
+    assert github(hostile, kept).returncode == 0 and kept.read_bytes() == example.stdout
+    assert kept.stat().st_mode & 0o077 == 0
+    api = ["api", "--method", "GET"]
+    listed = ["--json", "databaseId,attempt"]
+    place = "repos/{owner}/{repo}/"
+    requests = [json.loads(line) for line in asked.read_text().splitlines()]
+    assert sorted(requests) == sorted([
+        ["run", "list", "--workflow", hostile, "--status", "success", "--limit", "100", *listed],
+        ["run", "list", "--workflow", "55", "--status", "completed", "--limit", "60", *listed],
+        [*api, place + "actions/runs/1001"], [*api, place + "actions/runs/1001/attempts/1/jobs?per_page=100"],
+        [*api, place + "contents/.github/workflows/my%20ci.yml?ref=abc123", "-H", "Accept: application/vnd.github.raw"],
+        [*api, place + "actions/runs/1001/jobs?per_page=100&filter=all"], [*api, place + "actions/runs/1002/jobs?per_page=100&filter=all"]])
+    asked.unlink()
+    # A run ID needs no search for a run, and asks the same otherwise.
+    chosen = Path(root, "chosen.json")
+    assert github("1001", chosen).returncode == 0 and chosen.read_bytes() == example.stdout
+    assert sorted(map(json.loads, asked.read_text().splitlines())) == sorted(one for one in requests if "success" not in one)
+    p = github("404", root + "/no")
+    assert refused(p, b"Not Found (HTTP 404)") and b"Check the run ID" in p.stderr
+    asked.unlink()
+    assert refused(github("CI", kept), b"exists. Choose a new file") and refused(github("--repo=x", root + "/no"), b"is not the name of a workflow")
+    assert not asked.exists()
+    assert refused(github("Rerun", root + "/no"), b"passed without a rerun")
+    p = github("CI", root + "/no", BROKEN="1")
+    assert refused(p, b"HTTP 401: Bad?[31m credentials") and b"\x1b" not in p.stderr
+    assert refused(github("CI", root + "/no", PATH=root), b"needs gh") and not Path(root, "no").exists()
+    print("GitHub command passed")
     for stdin in (sp.DEVNULL, sp.PIPE):
         p = sp.run(["./dromograph", "tui", source], stdin=stdin, capture_output=True, timeout=10)
         assert p.returncode == 1 and p.stdout == b"" and b"tui needs a terminal" in p.stderr
@@ -178,7 +235,7 @@ with tempfile.TemporaryDirectory() as root:
     assert refused(diagram_for(dict(flow,tasks=[dict(job,id=str(i)) for i in range(25)])), b"Diagram limit")
     bad = Path(root,"bad")
     bad.write_text(json.dumps(dict(trace,events=[])))
-    # Viewers and reports open a workflow file directly, and refuse a tampered trace.
+    # Viewers and reports open a flow file directly, and refuse a tampered trace.
     assert b"retried after test #1 failed" in cli("explain","examples/demo.json").stdout
     assert f"{100 - len(doomed) / 10:.1f}% pass".encode() in cli("tries","examples/demo.json").stdout
     for command in ("replay","diagram","explain","tries","tui","gui"):
@@ -351,7 +408,7 @@ with tempfile.TemporaryDirectory() as root:
         (imported(workflow + "  Lint:\n    steps: []\n"), b'More than one job'),
         (imported("jobs: ["), b"not valid YAML"), (imported("name: CI"), b"has no jobs"),
         (cli("actions", "examples/actions.yml", "examples/demo.json"), b"not a job list"),
-        (cli("actions", "examples/actions.yml"), b"RUN is a saved trace")]:
+        (cli("actions", "examples/actions.yml"), b"RUN is a flow file or a saved trace")]:
         assert refused(p, reason), (reason, p.stderr)
 print("GitHub Actions import, warnings and refusals passed")
 print("Explanations, forecasts and trace refusal passed")
