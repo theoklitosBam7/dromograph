@@ -133,6 +133,17 @@ test "extreme values fit an 80 column terminal" {
     }
 }
 
+test "long names that differ at the end stay apart on an 80 by 24 screen" {
+    let long = "benchmarks with a very long name for every platform that the project supports"
+    let s = opened(Flow { seed: 0, workers: 2, capacity: 2, budget: 9, cancel: 0, tasks: [
+        job("$long (arm)", 3), job("$long (x86)", 4)
+    ] })
+    let text = screen(s, 80, 24)
+    // One lane each, then the event line with its state.
+    assert text.contains("benchmar") && text.contains("(arm) ") && text.contains("(x86) ")
+    assert text.contains("(x86) #1   success") && text.contains("next failing fate")
+}
+
 test "a full-size flow keeps the current task and the keys on an 80 by 24 screen" {
     let tasks: Vec<Job> = []
     for i in 0..128 {

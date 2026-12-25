@@ -1,0 +1,305 @@
+namespace dromograph
+
+// A finished GitHub Actions run holds the job times, and its workflow file holds the
+// dependencies. Together they give a flow in which one tick is one second.
+
+/// Why a run cannot be imported.
+pub struct Refusal { message: str }
+
+/// The imported flow, and what the reader should know before trusting it.
+pub struct Import { flow: Flow, warnings: Vec<str> }
+
+// The fields this needs from `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs`.
+@derive(std.Json)
+priv struct Record {
+    name: str, conclusion: Option<str>, run_attempt: u64, created_at: str,
+    started_at: Option<str>, completed_at: Option<str>
+}
+
+@derive(std.Json)
+priv struct Listing { total_count: u64, jobs: Vec<Record> }
+
+/// A job in the workflow file. `parts` is its title split at each `${{ }}` expression.
+/// `calls` marks a job that runs a reusable workflow.
+priv struct Recipe { key: str, title: str, parts: Vec<str>, needs: Vec<str>, calls: bool }
+
+/// A job of the run, with times in seconds since 1970.
+priv struct Past { name: str, recipe: u64, conclusion: str, created: i64, started: i64, completed: i64 }
+
+// GitHub creates a job when the jobs it needs have ended, so a larger difference
+// means that the dependencies are wrong.
+priv const TOLERANCE: i64 = 5
+priv const LONG_WAIT: i64 = 60
+
+/// Printable ASCII only, so that a name from a file cannot control a terminal.
+priv fn clean(name: str) -> str {
+    let result = ""
+    for c in name.trim().chars() {
+        if c < 32 || c > 126 { result.push("?") } else { result.push(std.text.from_utf8([c.to_u8()]) ?? "?") }
+    }
+    move result
+}
+
+priv fn split_title(title: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let open = title.find_from(r"${{", at) ?? break
+        let close = title.find_from("}}", open) ?? break
+        parts.push(title[at..open].clone())
+        at = close + 2
+    }
+    parts.push(title[at..title.len()].clone())
+    move parts
+}
+
+/// Whether `name` holds all parts in order, with any text between them.
+priv fn fits_parts(parts: Vec<str>, name: str) -> bool {
+    let last = parts.len() - 1
+    if last == 0 { return name == parts[0] }
+    if !name.starts_with(parts[0]) || !name.ends_with(parts[last]) { return false }
+    let at = parts[0].len()
+    for i in 1..last {
+        let found = name.find_from(parts[i], at) ?? return false
+        at = found + parts[i].len()
+    }
+    at + parts[last].len() <= name.len()
+}
+
+priv fn followed_by(parts: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let result = parts.clone()
+    let last = result.len() - 1
+    result[last] = "${parts[last]}${more[0]}"
+    for i in 1..more.len() { result.push(more[i].clone()) }
+    move result
+}
+
+// GitHub adds matrix values in parentheses, and the inner job of a reusable workflow
+// after a slash. A skipped job keeps its unexpanded title or its key.
+priv fn describes(r: Recipe, job: Record) -> bool {
+    if (job.conclusion ?? "") == "skipped" && (job.name == r.key || job.name == r.title) { return true }
+    if r.calls {
+        return fits_parts(followed_by(r.parts, [" / ", ""]), job.name) ||
+            fits_parts(followed_by(r.parts, [" (", ") / ", ""]), job.name)
+    }
+    fits_parts(r.parts, job.name) || fits_parts(followed_by(r.parts, [" (", ")"]), job.name)
+}
+
+// Several titles can fit one name. The one with the most fixed text is the closest.
+priv fn recipe_for(all: Vec<Recipe>, job: Record) -> u64 fails { Refusal } {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    let tied = false
+    for i in 0..all.len() {
+        if !describes(all[i], job) { continue }
+        let fixed: u64 = 0
+        for part in all[i].parts { fixed += part.len() }
+        if best.is_none() || fixed > most {
+            best = .Some(i)
+            most = fixed
+            tied = false
+        } else if fixed == most { tied = true }
+    }
+    let .Some(found) = best else {
+        fail Refusal { message: "No job in the workflow file matches \"${clean(job.name)}\". Use the file from the commit of the run." }
+    }
+    if tied { fail Refusal { message: "More than one job in the workflow file matches \"${clean(job.name)}\"." } }
+    found
+}
+
+priv fn read_needs(doc: yaml.Doc, job: yaml.NodeId) -> Vec<str> {
+    let needs: Vec<str> = []
+    let .Some(raw) = doc.get(job, "needs") else { return needs }
+    let .Some(list) = doc.resolve(raw) else { return needs }
+    if doc.kind(list) is .Scalar {
+        if doc.as_str(list) is .Some(one) { needs.push(one) }
+        return needs
+    }
+    let at = doc.first_child(list)
+    while at is .Some(item) {
+        if doc.resolve(item) is .Some(node) {
+            if doc.as_str(node) is .Some(one) { needs.push(one) }
+        }
+        at = doc.next_child(list, item)
+    }
+    move needs
+}
+
+priv fn read_recipes(workflow: str) -> Vec<Recipe> fails { Refusal } {
+    let doc = yaml.Doc.parse(workflow) catch {
+        yaml.Error { line, .. } => fail Refusal { message: "The workflow file is not valid YAML at line $line." }
+    }
+    let recipes: Vec<Recipe> = []
+    let missing = "The workflow file has no jobs. Give the YAML file first and the job list second."
+    let .Some(root) = doc.doc_root(0) else { fail Refusal { message: missing } }
+    let .Some(raw) = doc.get(root, "jobs") else { fail Refusal { message: missing } }
+    let .Some(jobs) = doc.resolve(raw) else { fail Refusal { message: missing } }
+    let at = doc.first_child(jobs)
+    while at is .Some(name) {
+        let .Some(value) = doc.next_child(jobs, name) else { break }
+        at = doc.next_child(jobs, value)
+        let key = doc.as_str(name) ?? ""
+        let .Some(job) = doc.resolve(value) else { continue }
+        let title = key.clone()
+        if doc.get(job, "name") is .Some(given) {
+            if doc.as_str(given) is .Some(text) { title = text }
+        }
+        let parts = split_title(title)
+        recipes.push(Recipe { key: move key, title: move title, parts: move parts,
+            needs: read_needs(doc, job), calls: doc.get(job, "uses").is_some() })
+    }
+    for r in recipes {
+        for need in r.needs {
+            if !recipes.any({ other => other.key == need }) {
+                fail Refusal { message: "\"${clean(r.key)}\" needs \"${clean(need)}\", which is not in the workflow file." }
+            }
+        }
+    }
+    move recipes
+}
+
+priv fn seconds(stamp: str) -> i64 fails { Refusal } {
+    let zero = std.time.parse_rfc3339("1970-01-01T00:00:00Z") catch { std.Malformed { .. } => fail Refusal { message: "No epoch" } }
+    let time = std.time.parse_rfc3339(stamp) catch {
+        std.Malformed { .. } => fail Refusal { message: "The job list has an invalid time." }
+    }
+    std.time.between(zero, time).ns / 1000000000
+}
+
+priv fn read_run(raw: str, recipes: Vec<Recipe>) -> Vec<Past> fails { Refusal } {
+    let run = std.json.decode<Listing>(raw) catch {
+        std.json.Bad { .. } => fail Refusal { message: "The second file is not a job list from the GitHub API. Save it with gh api \"repos/{owner}/{repo}/actions/runs/RUN_ID/jobs?per_page=100\"." }
+    }
+    if run.jobs.is_empty() { fail Refusal { message: "The run has no jobs." } }
+    if run.total_count > run.jobs.len() {
+        fail Refusal { message: "The file has ${run.jobs.len()} of the ${run.total_count} jobs in the run. Save it with per_page=100. Runs with more than 100 jobs are not supported." }
+    }
+    let all: Vec<Past> = []
+    for job in run.jobs {
+        if job.run_attempt > 1 {
+            fail Refusal { message: "This is attempt ${job.run_attempt} of the run, which mixes the times of several attempts. Save the first one from runs/RUN_ID/attempts/1/jobs." }
+        }
+        let recipe = recipe_for(recipes, job)?
+        let .Some(conclusion) = job.conclusion.clone() else {
+            fail Refusal { message: "\"${clean(job.name)}\" has not finished." }
+        }
+        let created = seconds(job.created_at)?
+        let completed = seconds(job.completed_at ?? job.created_at)?
+        all.push(Past { name: job.name.clone(), recipe, conclusion: move conclusion, created,
+            started: seconds(job.started_at ?? job.created_at)?, completed })
+    }
+    move all
+}
+
+priv fn ran(job: Past) -> bool { job.conclusion != "skipped" }
+priv fn broke(job: Past) -> bool { ran(job) && job.conclusion != "success" && job.conclusion != "neutral" }
+
+// The jobs that had to end before a job of this recipe. A need that did not run
+// passes on its own needs. `seen` stops at cycles in an invalid file.
+priv fn collect_needs(recipes: Vec<Recipe>, jobs: Vec<Past>, recipe: u64, mut seen: Vec<u64>, mut found: Vec<u64>) {
+    for need in recipes[recipe].needs {
+        for k in 0..recipes.len() {
+            if recipes[k].key != need || seen.contains(k) { continue }
+            seen.push(k)
+            let any = false
+            for i in 0..jobs.len() {
+                if jobs[i].recipe != k || !ran(jobs[i]) { continue }
+                found.push(i)
+                any = true
+            }
+            if !any { collect_needs(recipes, jobs, k, mut seen, mut found) }
+        }
+    }
+}
+
+priv fn needed_by(recipes: Vec<Recipe>, jobs: Vec<Past>, recipe: u64) -> Vec<u64> {
+    let seen: Vec<u64> = []
+    let found: Vec<u64> = []
+    collect_needs(recipes, jobs, recipe, mut seen, mut found)
+    found.sort()
+    move found
+}
+
+// Unique task names. Jobs can share a name, or become equal when shortened.
+priv fn name_tasks(jobs: Vec<Past>) -> Vec<str> {
+    let names: Vec<str> = []
+    for job in jobs {
+        let full = clean(job.name)
+        if full.is_empty() { full = "job" }
+        let name = shorten(full, ID_MAX)
+        let copy: u64 = 1
+        while names.contains(name) {
+            copy += 1
+            let ending = " ($copy)"
+            name = "${shorten(full, ID_MAX - ending.len())}$ending"
+        }
+        names.push(move name)
+    }
+    move names
+}
+
+priv fn listed(names: Vec<str>) -> str {
+    let shown: Vec<str> = []
+    for i in 0..std.num.min(names.len(), 5) { shown.push(names[i].clone()) }
+    let text = std.text.join(shown, ", ")
+    if names.len() > 5 { text.push(" and ${names.len() - 5} more") }
+    move text
+}
+
+pub fn import_actions(workflow: str, listing: str) -> Import fails { Refusal } {
+    let recipes = read_recipes(workflow)?
+    let every = read_run(listing, recipes)?
+    // The first task in a flow starts first, so keep the order of the real run.
+    every.sort_by { a, b => a.started.cmp(b.started) }
+    let jobs: Vec<Past> = []
+    let unknown: Vec<str> = []
+    for job in every {
+        if ran(job) { jobs.push(job.clone()); continue }
+        if needed_by(recipes, every, job.recipe).any({ i => broke(every[i]) }) { unknown.push(clean(job.name)) }
+    }
+    if jobs.is_empty() { fail Refusal { message: "Every job in the run was skipped." } }
+
+    let opened = jobs[0].created
+    for job in jobs { opened = std.num.min(opened, job.created) }
+    let names = name_tasks(jobs)
+    let broken: Vec<str> = []
+    let slow: Vec<str> = []
+    let renamed: u64 = 0
+    let tasks: Vec<Job> = []
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        let deps: Vec<str> = []
+        let ready = opened
+        for d in needed_by(recipes, jobs, job.recipe) {
+            ready = std.num.max(ready, jobs[d].completed)
+            deps.push(names[d].clone())
+        }
+        let late = job.created - ready
+        if late > TOLERANCE || late < 0 - TOLERANCE {
+            fail Refusal { message: "The needs of \"${names[i]}\" do not fit its times: GitHub created it at ${job.created - opened} s, but its needs ended at ${ready - opened} s. Use the workflow file from the commit of the run." }
+        }
+        if broke(job) { broken.push(names[i].clone()) }
+        if job.started - ready > LONG_WAIT { slow.push("${names[i]} (${job.started - ready} s)") }
+        if names[i] != job.name { renamed += 1 }
+        tasks.push(Job { id: names[i].clone(), deps: move deps, ticks: std.num.max(job.completed - ready, 1).to_u64(),
+            units: 1, cost: 1, timeout: 1000000, retries: 0, fail_pct: 0 })
+    }
+
+    let warnings: Vec<str> = []
+    if !broken.is_empty() { warnings.push("These jobs did not succeed. They pass in the simulation, with their recorded time: ${listed(broken)}") }
+    if !unknown.is_empty() { warnings.push("These jobs were skipped after a job that did not succeed, so they have no time and are left out: ${listed(unknown)}") }
+    if !slow.is_empty() { warnings.push("These jobs waited more than $LONG_WAIT s to start. The wait is part of their ticks, so a simulation with fewer workers can count it twice: ${listed(slow)}") }
+    if renamed > 0 { warnings.push("$renamed job names were changed to be unique and at most $ID_MAX ASCII characters.") }
+
+    let flow = Flow { seed: 0, workers: tasks.len(), capacity: tasks.len(), budget: 1000000000, cancel: 0, tasks: move tasks }
+    let problem = validate(flow)
+    if problem != "" { fail Refusal { message: "The run does not make a valid workflow: $problem" } }
+    Import { flow: move flow, warnings: move warnings }
+}
+
+/// A flow as JSON with one task per line, which is easy to edit by hand.
+pub fn flow_text(f: Flow) -> str {
+    let rows: Vec<str> = []
+    for j in f.tasks { rows.push("    ${std.json.encode(j)}") }
+    "{\n  \"seed\": ${f.seed}, \"workers\": ${f.workers}, \"capacity\": ${f.capacity}, \"budget\": ${f.budget}, \"cancel\": ${f.cancel},\n  \"tasks\": [\n${std.text.join(rows, ",\n")}\n  ]\n}\n"
+}

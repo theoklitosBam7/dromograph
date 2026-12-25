@@ -16,7 +16,7 @@ priv fn label(id: str) -> str {
 pub fn diagram(t: Trace) -> str fails { mermaid.Error } {
     let src = "sequenceDiagram\nparticipant S as Scheduler\n"
     for i in 0..t.flow.tasks.len() {
-        src.push("participant J$i as J$i ${label(t.flow.tasks[i].id)}\n")
+        src.push("participant J$i as J$i ${label(shorten(t.flow.tasks[i].id, 32))}\n")
     }
     for e in t.events {
         let task = "J${e.task}"

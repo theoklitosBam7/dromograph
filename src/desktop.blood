@@ -7,6 +7,9 @@ priv fn color(rgb: u32, alpha: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(rgb, a
 priv struct Plot { left: f32, width: f32, scale: u64, lanes: f32, row: f32, first: u64, last: u64 }
 
 priv const GUTTER: f32 = 132.0
+priv const GUTTER_MAX: f32 = 240.0
+// The usual width of a letter in a task name.
+priv const LETTER: f32 = 7.0
 priv const STATUS: f32 = 84.0
 priv const WAVES: f32 = 104.0
 priv const RAIL: f32 = 316.0
@@ -25,7 +28,10 @@ priv fn plot_for(s: Viewer, width: f32, height: f32) -> Plot {
     while (fits + 1).to_f32() * LANE_MIN <= room && fits < n { fits += 1 }
     let (first, last) = visible_tasks(s, fits)
     let row = std.num.clamp(room / (last - first).to_f32(), LANE_MIN, LANE_MAX)
-    Plot { left: GUTTER, width: std.num.max(width - GUTTER - STATUS, 40.0), scale: horizon(s), lanes: WAVES, row, first, last }
+    let longest: u64 = 0
+    for j in s.readings[s.selected].trace.flow.tasks { longest = std.num.max(longest, j.id.len()) }
+    let left = std.num.clamp(longest.to_f32() * LETTER + 12.0, GUTTER, GUTTER_MAX)
+    Plot { left, width: std.num.max(width - left - STATUS, 40.0), scale: horizon(s), lanes: WAVES, row, first, last }
 }
 
 priv fn mark(mut v: ui.View<Nav>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0) {
@@ -78,7 +84,7 @@ priv fn draw_lanes(s: Viewer, mut v: ui.View<Nav>, p: Plot) {
         if i == current { mark(mut v, 0.0 - 8.0, y, p.left + p.width + STATUS + 8.0, p.row, color(SMOKE), 4.0) }
         let state = status(s, i)
         let text = y + (p.row - 16.0) / 2.0
-        note(mut v, r.trace.flow.tasks[i].id, 0.0, text, p.left - 12.0, color(if i == current { BONE } else { ASH }))
+        note(mut v, shorten(r.trace.flow.tasks[i].id, ((p.left - 12.0) / LETTER).to_u64()), 0.0, text, p.left - 12.0, color(if i == current { BONE } else { ASH }))
         note(mut v, state, p.left + p.width + 12.0, text, STATUS, color(status_color(state)))
     }
     for one in r.study.spans {

@@ -37,10 +37,11 @@ blood build
 | `gui RUN...` | Opens one or more runs in the macOS window |
 | `replay TRACE` | Checks a trace and prints its events |
 | `diagram RUN` | Writes a sequence diagram to stdout as SVG |
+| `actions WORKFLOW JOBS` | Prints a workflow file made from a finished [GitHub Actions run](#github-actions-import) |
 | `mcp` | Serves the [MCP tools](#mcp-tools) on stdin and stdout |
 | `pi FILE`, `codex FILE` | Lists [event categories](#session-inspection) from a session file |
 
-Exit status 0 means the command worked, even if the simulated workflow failed. Status 2 means bad usage, an unreadable or invalid file, a trace that does not replay, or a diagram over its limits. `tui` returns 1 if its input or output is not a terminal, or if a terminal error stops it. `mcp` returns 1 if the server fails.
+Exit status 0 means the command worked, even if the simulated workflow failed. Status 2 means bad usage, an unreadable or invalid file, a trace that does not replay, a GitHub Actions run that cannot be imported, or a diagram over its limits. `tui` returns 1 if its input or output is not a terminal, or if a terminal error stops it. `mcp` returns 1 if the server fails.
 
 Error messages go to stderr, so redirected output never contains them. `fates` also writes its elapsed time to stderr.
 
@@ -89,6 +90,39 @@ The model assumes that failures are independent. Real failures often have a shar
 
 On a 10-core Apple Silicon Mac, the 40,000 simulations for `examples/release.json` take about 10 ms, or 55 ms with `BLOOD_THREADS=1`. The output is identical.
 
+## GitHub Actions import
+
+`actions` turns one finished run into a workflow file with your real job times. Try it on the synthetic example:
+
+```sh
+FLOW=$(mktemp "${TMPDIR:-/tmp}/dromograph.XXXXXX")
+./dromograph actions examples/actions.yml examples/actions-jobs.json > "$FLOW"
+./dromograph explain "$FLOW"
+```
+
+For your own run, save its job list and the workflow file from the same commit. Run this in the repository, with your run ID and the path of your workflow file:
+
+```sh
+RUN_ID=123456789
+gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
+SHA=$(gh run view "$RUN_ID" --json headSha --jq .headSha)
+gh api "repos/{owner}/{repo}/contents/.github/workflows/ci.yml?ref=$SHA" -H "Accept: application/vnd.github.raw" > ci.yml
+dromograph actions ci.yml jobs.json > flow.json
+```
+
+The shell replaces an existing file with each `>`. Dromograph itself makes no network request. The output from `gh run view --json jobs` does not work, because it leaves out the time when GitHub created each job.
+
+One tick is one second. Each job or matrix variant becomes a task, and `needs` becomes `deps`. A task lasts from the end of its last need to the end of the job, so it includes the wait for a runner. Workers and units start at the number of tasks, so nothing limits the run at first. Failure rates start at 0, because one run cannot show how often a job fails.
+
+- **Skipped jobs** have no task. The jobs after them take over their needs.
+- **Failed and cancelled jobs** pass in the simulation, with their recorded time. A warning names them, and also names the jobs that were skipped after them.
+- **Long waits** of more than 60 seconds give a warning. If all your runners were busy, a simulation with fewer workers counts that wait twice.
+- **Reusable workflows** give one task for each job that ran, but the import does not read the dependencies between those jobs.
+
+GitHub creates a job when its needs have ended. The import refuses a run if a job was created more than 5 seconds from that time, if a job name does not match the workflow file, or if the run is a rerun. A rerun mixes the times of several attempts, so save the first attempt from `runs/RUN_ID/attempts/1/jobs`.
+
+The import accepts up to 100 jobs. Without changes, the simulated finish normally equals the real one. That shows that the import is consistent, not that a predicted change is correct. Job times also vary between runs, so one run can point at the wrong job.
+
 ## Workflow semantics
 
 [The demo](examples/demo.json) is a small complete workflow. Every field is required, unknown fields are rejected, and numbers are unsigned integers.
@@ -104,7 +138,7 @@ On a 10-core Apple Silicon Mac, the 40,000 simulations for `examples/release.jso
 
 | Task field | Meaning |
 | --- | --- |
-| `id` | Unique name of 1 to 32 printable ASCII characters, without spaces |
+| `id` | Unique name of 1 to 100 printable ASCII characters; spaces are allowed, but not at the start or end. The viewers shorten the middle of long names |
 | `deps` | IDs of the tasks that must succeed first, without repeats or cycles |
 | `ticks` | Duration of an attempt, 1 to 1,000,000 |
 | `timeout` | Longest an attempt can run; at least 1 |
@@ -218,6 +252,7 @@ The source is in `src/`, with the Blood tests beside it. The smoke tests are in 
 | `fates.blood` | The sweep over seeds and pool sizes |
 | `viewer.blood` | State, what-ifs, playback, wording and colors for both viewers |
 | `terminal.blood`, `desktop.blood` | Layout and input for each viewer |
+| `actions.blood` | The GitHub Actions import |
 | `diagram.blood`, `protocol.blood`, `imports.blood` | SVG export, MCP tools and session inspection |
 
 The scheduler moves a virtual clock to the next completion, timeout or cancellation, so results do not depend on the speed of the computer. It evaluates attempts that end together through Blood's `Tasks` effect, then commits their results in file order.
@@ -248,7 +283,7 @@ Build before the smoke tests, because they run the built program.
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |
 | Threaded and inline sweeps | Identical results for one workflow |
 | Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout |
-| Smoke tests | A saved version 1 trace, the version 2 draw against a separate Python version, trace files with six competing writers, MCP requests and limits, reports, SVG export, errors on stderr with an empty stdout, and the terminal viewer when its pseudo-terminal closes |
+| Smoke tests | A saved version 1 trace, the version 2 draw against a separate Python version, trace files with six competing writers, MCP requests and limits, reports, SVG export, the import of a synthetic GitHub Actions run with its warnings and refusals, errors on stderr with an empty stdout, and the terminal viewer when its pseudo-terminal closes |
 
 These tests do not prove the scheduler correct for every workflow. The abstract model checks its own rules, not the scheduler code. No automated test sends input to the live window or to a real terminal.
 

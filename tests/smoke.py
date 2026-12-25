@@ -165,5 +165,58 @@ with tempfile.TemporaryDirectory() as root:
     assert f"{100 - len(doomed) / 10:.1f}% pass".encode() in cli("fates","examples/demo.json").stdout
     for command in ("replay","diagram","explain","fates","tui","gui"):
         assert refused(cli(command,bad), b"does not replay")
+
+workflow = Path("examples/actions.yml").read_text()
+listing = json.loads(Path("examples/actions-jobs.json").read_bytes())
+with tempfile.TemporaryDirectory() as root:
+    def imported(text=workflow, jobs=(), **fields):
+        """Import the example with some jobs changed: {name: {field: value}}."""
+        changed = [dict(j, **dict(jobs).get(j["name"], {})) for j in listing["jobs"]]
+        yml, runs = Path(root, "ci.yml"), Path(root, "jobs.json")
+        yml.write_text(text)
+        runs.write_text(json.dumps({**listing, "jobs": changed, **fields}))
+        return cli("actions", yml, runs)
+    def tasks(p):
+        assert p.returncode == 0, p.stderr
+        return {t["id"]: (sorted(t["deps"]), t["ticks"]) for t in json.loads(p.stdout)["tasks"]}
+
+    plain = imported()
+    assert plain.stderr == b""
+    # Browser tests needed the skipped docs job, which passes on its own need.
+    assert tasks(plain) == {
+        "changes": ([], 10), "Lint": ([], 70), "build": (["changes"], 123),
+        "Test on ubuntu-latest": (["changes"], 124), "Test on windows-latest": (["changes"], 300),
+        "Browser tests": (["build", "changes"], 207),
+        "publish / upload": (["Browser tests", "Lint", "Test on ubuntu-latest", "Test on windows-latest"], 35)}
+    saved = Path(root, "flow.json")
+    saved.write_bytes(plain.stdout)
+    assert cli("explain", saved).stdout.startswith(b"Every task passed by t+375\n")
+    aliased = workflow.replace("needs: changes", "needs: &first changes", 1).replace("needs: changes", "needs: *first")
+    assert "*first" in aliased and imported(aliased).stdout == plain.stdout
+
+    failed = imported(jobs={"Browser tests": {"conclusion": "failure"}, "publish / upload": {"name": "publish", "conclusion": "skipped"}})
+    assert "publish" not in tasks(failed) and "Browser tests" in tasks(failed)
+    assert b"did not succeed. They pass in the simulation, with their recorded time: Browser tests\n" in failed.stderr
+    assert b"are left out: publish\n" in failed.stderr
+    slow = imported(jobs={"Test on windows-latest": {"started_at": "2026-01-05T12:03:00Z"}})
+    assert b"Test on windows-latest (170 s)" in slow.stderr and slow.stdout.count(b'"ticks":300') == 1
+    # Equal, long and unprintable names become valid, unique task names.
+    odd = "Test on \x1b[2J" + "é" * 200
+    renamed = tasks(imported(jobs={"Test on windows-latest": {"name": odd}, "Test on ubuntu-latest": {"name": odd}}))
+    assert len(renamed) == 7 and max(map(len, renamed)) == 100 and all(n.isascii() and n.isprintable() for n in renamed)
+
+    for p, reason in [
+        (imported(jobs={"build": {"run_attempt": 2}}), b"attempt 2 of the run"),
+        (imported(jobs={"build": {"name": "compile\x1b"}}), b'matches "compile?"'),
+        (imported(jobs={"build": {"conclusion": None, "completed_at": None}}), b'"build" has not finished'),
+        (imported(total_count=101), b"8 of the 101 jobs"),
+        (imported(workflow.replace("needs: [build, docs]", "needs: lint")), b'needs of "Browser tests" do not fit'),
+        (imported(workflow.replace("needs: [build, docs]", "needs: gone")), b'needs "gone", which is not'),
+        (imported(workflow + "  Lint:\n    steps: []\n"), b'More than one job'),
+        (imported("jobs: ["), b"not valid YAML"), (imported("name: CI"), b"has no jobs"),
+        (cli("actions", "examples/actions.yml", "examples/demo.json"), b"not a job list"),
+        (cli("actions", "examples/actions.yml"), b"RUN is a saved trace")]:
+        assert refused(p, reason), (reason, p.stderr)
+print("GitHub Actions import, warnings and refusals passed")
 print("Explanations, forecasts and trace refusal passed")
 print("SVG XML, retries, cancellation, labels, limits and invalid trace passed")

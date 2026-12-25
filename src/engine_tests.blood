@@ -106,6 +106,19 @@ test "invalid graphs" {
     assert validate(f) == "invalid or duplicate id"
 }
 
+priv fn named(id: str) -> str {
+    let f = fixture(0)
+    f.tasks[2].id = id.clone()
+    validate(f)
+}
+
+test "task names can have spaces and 100 characters" {
+    let long = pad("x", 100).replace(" ", "x")
+    assert named("Test (ubuntu, 24)") == "" && named(long) == ""
+    assert named("${long}x") == "invalid or duplicate id"
+    for bad in [" c", "c ", "c\n", "é"] { assert named(bad) == "unsafe id" }
+}
+
 test "replay detects a changed event" {
     provide { std.tasks.Tasks.Deterministic } {
         let f = fixture(14)

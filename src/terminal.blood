@@ -106,7 +106,8 @@ priv fn draw_chart(s: Viewer, mut v: tui.View<Nav>, width: u64, rows: u64) {
     let r = s.readings[s.selected]
     let f = r.trace.flow
     let gutter: u64 = 8
-    for j in f.tasks { gutter = std.num.max(gutter, std.num.min(j.id.len(), 16)) }
+    let widest = std.num.clamp(width / 4, 16, 40)
+    for j in f.tasks { gutter = std.num.max(gutter, std.num.min(j.id.len(), widest)) }
     gutter += 1
     let columns = width.saturating_sub(gutter + 10)
     if columns < 8 { return }
@@ -139,7 +140,7 @@ priv fn draw_chart(s: Viewer, mut v: tui.View<Nav>, width: u64, rows: u64) {
     for i in first..last {
         let state = status(s, i)
         v.rich() { mut v =>
-            v.span(fit(f.tasks[i].id, gutter), pen(if i == current { BONE } else { ASH }, i == current))
+            v.span(fit(shorten(f.tasks[i].id, gutter - 1), gutter), pen(if i == current { BONE } else { ASH }, i == current))
             draw_cells(mut v, lane(s, i, columns))
             v.span(" $state", pen(status_color(state)))
         }
@@ -230,7 +231,8 @@ pub fn draw_terminal(s: Viewer, mut v: tui.View<Nav>) {
         } else {
             draw_chart(s, mut v, width, std.num.max(height.saturating_sub(19), 3))
             v.text(" ")
-            v.text_untrusted(event_line(s), inked(BONE, true))
+            // Leave room for the tick, the attempt and the state.
+            v.text_untrusted(event_line(s, std.num.max(width.saturating_sub(30), 32)), inked(BONE, true))
             v.text_untrusted(diagnosis(s), inked(BONE))
             for info in details(s) { v.text_untrusted(info, inked(ASH)) }
             v.row() { mut v =>

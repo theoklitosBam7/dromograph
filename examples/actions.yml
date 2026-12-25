@@ -1,0 +1,43 @@
+# A synthetic workflow. `examples/actions-jobs.json` is an invented run of it.
+name: CI
+on: pull_request
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./list-changes
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./lint
+  docs:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./build-docs
+  test:
+    name: Test on ${{ matrix.os }}
+    needs: changes
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: ./test
+  build:
+    needs: [changes]
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./build
+  e2e:
+    name: Browser tests
+    needs: [build, docs]
+    if: ${{ !failure() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./browser-tests
+  publish:
+    needs: [lint, test, e2e]
+    uses: ./.github/workflows/publish.yml

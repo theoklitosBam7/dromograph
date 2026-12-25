@@ -255,10 +255,10 @@ pub fn heading(s: Viewer) -> str {
     "$name   seed ${r.trace.flow.seed}   event ${s.cursor + 1}/${r.trace.events.len()}   simulated"
 }
 
-pub fn event_line(s: Viewer) -> str {
+pub fn event_line(s: Viewer, name_width: u64 = ID_MAX) -> str {
     let t = s.readings[s.selected].trace
     let e = t.events[s.cursor]
-    "t+${e.tick}   ${t.flow.tasks[e.task].id} #${e.attempt}   ${e.state}"
+    "t+${e.tick}   ${shorten(t.flow.tasks[e.task].id, name_width)} #${e.attempt}   ${e.state}"
 }
 
 pub fn details(s: Viewer) -> Vec<str> {
@@ -339,7 +339,7 @@ pub fn chain_text(s: Viewer) -> str {
     if hidden > 0 { parts.push("$hidden earlier") }
     for i in hidden..n {
         let one = r.study.spans[r.study.chain[i]]
-        parts.push("${attempt_name(r.trace, one)} (${one.end - one.start})")
+        parts.push("${shorten(r.trace.flow.tasks[one.task].id, 32)} #${one.attempt} (${one.end - one.start})")
     }
     std.text.join(parts, " > ")
 }

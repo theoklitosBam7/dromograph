@@ -33,6 +33,7 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 - **Desktop chart:** draw with `paint_rect` and `paint_text`. `v.canvas` drops everything past 256 strokes, and a 128-task run needs more.
 - **Writing files:** all trace writes go through `publish.blood`, which refuses existing paths and aliases. Read the [trace output policy](README.md#trace-output-policy) before changing it.
 - **MCP tools:** accept bounded inline data only, with no paths or file access. The limits are in [MCP tools](README.md#mcp-tools).
+- **GitHub Actions import:** refuse a run instead of guessing its dependencies. The check against each job's `created_at` time is what catches a wrong workflow file. Pass every name from the files through `clean` before you print it.
 - **Session imports:** print only allowlisted event categories, never payloads. Use synthetic or sanitized fixtures.
 
 ## Verify

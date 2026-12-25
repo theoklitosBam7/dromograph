@@ -21,6 +21,18 @@ pub struct Event {
     active: u64, units: u64, spent: u64
 }
 
+/// The longest task name, in characters. Matrix jobs in CI have long names.
+pub const ID_MAX: u64 = 100
+
+/// An ASCII name in at most `width` characters. It loses its middle, because
+/// matrix variants often differ only at the end.
+pub fn shorten(name: str, width: u64) -> str {
+    if name.len() <= width { return name.clone() }
+    if width < 5 { return name[0..width].clone() }
+    let tail = (width - 2) / 2
+    "${name[0..width - 2 - tail]}..${name[name.len() - tail..name.len()]}"
+}
+
 pub fn index_of(f: Flow, id: str) -> u64 {
     for i in 0..f.tasks.len() {
         if f.tasks[i].id == id { return i }
@@ -44,10 +56,11 @@ pub fn validate(f: Flow) -> str {
     if n == 0 || n > 128 || f.workers == 0 || f.capacity == 0 { return "invalid limits" }
     for i in 0..n {
         let j = f.tasks[i]
-        if j.id.is_empty() || j.id.len() > 32 || index_of(f, j.id) != i { return "invalid or duplicate id" }
+        if j.id.is_empty() || j.id.len() > ID_MAX || index_of(f, j.id) != i { return "invalid or duplicate id" }
         for c in j.id.chars() {
-            if c < 33 || c > 126 { return "unsafe id" }
+            if c < 32 || c > 126 { return "unsafe id" }
         }
+        if j.id.starts_with(" ") || j.id.ends_with(" ") { return "unsafe id" }
         if j.ticks == 0 || j.ticks > 1000000 || j.timeout == 0 || j.retries > 16 || j.fail_pct > 100 || j.units == 0 || j.units > f.capacity { return "invalid task limits" }
         let seen: Vec<str> = []
         for d in j.deps {
