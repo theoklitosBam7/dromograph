@@ -93,10 +93,10 @@ test "desktop buttons, keys and dragging drive the view" {
     let window = ui.Window.headless(.Dark)
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
     let columns = ui.key("root").child("columns")
-    let buttons = columns.child("main").child("buttons")
-    scene.input_with(mut s, .Activate(buttons.child("first")), draw_desktop, dispatch)
+    let buttons = columns.child("main").child("event").child("buttons")
+    scene.input_with(mut s, .Activate(buttons.child("first").child("key")), draw_desktop, dispatch)
     assert s.cursor == 0
-    scene.input_with(mut s, .Activate(buttons.child("next")), draw_desktop, dispatch)
+    scene.input_with(mut s, .Activate(buttons.child("next").child("key")), draw_desktop, dispatch)
     assert s.cursor == 1
     scene.input_with(mut s, .Key { key: .End }, draw_desktop, dispatch)
     assert s.cursor == last_event(s)
@@ -107,12 +107,108 @@ test "desktop buttons, keys and dragging drive the view" {
     assert s.cursor == last_event(s)
     scene.input_with(mut s, .Up { x: 1200.0, y: 300.0 }, draw_desktop, dispatch)
     let rail = columns.child("rail")
-    scene.input_with(mut s, .Activate(rail.child("workers").child("more")), draw_desktop, dispatch)
+    scene.input_with(mut s, .Activate(rail.child("limits").child("workers").child("line").child("more")), draw_desktop, dispatch)
     assert s.readings[s.selected].trace.flow.workers == 2
     // Undo appears with the what-if, one frame later.
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
-    scene.input_with(mut s, .Activate(buttons.child("reset")), draw_desktop, dispatch)
+    scene.input_with(mut s, .Activate(buttons.child("reset").child("key")), draw_desktop, dispatch)
     assert s.readings.len() == 1
+}
+
+test "the tour moves by key and only its highlighted controls respond" {
+    let s = opened(flaky())
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let scene = ui.Scene.open<Nav>(1024, 1240.0, 800.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let columns = ui.key("root").child("columns")
+    let main = columns.child("main")
+    let more = columns.child("rail").child("limits").child("workers").child("line").child("more")
+    let place = scene.rect_of(main.child("chart"))
+    let end = s.cursor
+    scene.input_with(mut s, .Activate(main.child("event").child("buttons").child("tour").child("key")), draw_desktop, dispatch)
+    assert s.tour == 1
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    assert scene.rect_of(main.child("chart")) == place
+    // The arrows move the tour and not the playhead, and a dimmed button does nothing.
+    scene.input_with(mut s, .Key { key: .Right }, draw_desktop, dispatch)
+    assert s.tour == 2 && s.cursor == end
+    scene.input_with(mut s, .Activate(more), draw_desktop, dispatch)
+    assert s.readings.len() == 1
+    for _ in 0..3 {
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+        scene.input_with(mut s, .Key { key: .Right }, draw_desktop, dispatch)
+    }
+    assert s.tour == 5
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let .Some(at) = scene.rect_of(more) else { assert false; return }
+    scene.input_with(mut s, .Down { x: at.x + 5.0, y: at.y + 5.0 }, draw_desktop, dispatch)
+    scene.input_with(mut s, .Up { x: at.x + 5.0, y: at.y + 5.0 }, draw_desktop, dispatch)
+    assert s.tour == 5 && s.readings[s.selected].trace.flow.workers == 2
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    scene.input_with(mut s, .Key { key: .Escape }, draw_desktop, dispatch)
+    assert s.tour == 0
+}
+
+test "a tooltip says what its control does and moves nothing" {
+    let s = opened(flaky())
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let scene = ui.Scene.open<Nav>(1024, 1240.0, 800.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let rail = ui.key("root").child("columns").child("rail")
+    let workers = rail.child("limits").child("workers")
+    let tip = workers.child("tip").child("line").child("chip")
+    let .Some(at) = scene.rect_of(workers.child("line").child("more")) else { assert false; return }
+    let below = scene.rect_of(rail.child("squares"))
+    assert scene.rect_of(tip).is_none()
+    scene.input_with(mut s, .Move { x: at.x + 5.0, y: at.y + 5.0 }, draw_desktop, dispatch)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let .Some(shown) = scene.rect_of(tip) else { assert false; return }
+    assert shown.y >= at.y + at.h && shown.x + shown.w <= 1240.0
+    assert scene.rect_of(rail.child("squares")) == below
+    // A narrow button does not grow to the width of its tooltip.
+    let play = ui.key("root").child("columns").child("main").child("event").child("buttons")
+    let next_to = scene.rect_of(play.child("first"))
+    let .Some(button) = scene.rect_of(play.child("play")) else { assert false; return }
+    scene.input_with(mut s, .Move { x: button.x + 5.0, y: button.y + 5.0 }, draw_desktop, dispatch)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    assert scene.rect_of(play.child("play").child("tip").child("line").child("chip")).is_some()
+    assert scene.rect_of(play.child("first")) == next_to
+    // The text follows the state, and a control that the tour blocks has none.
+    let f = s.readings[0].trace.flow
+    assert hint(s, .MoreWorkers) == "Change to ${f.workers + 1} workers"
+    go(mut s, .Pool { workers: f.tasks.len(), capacity: f.capacity })
+    assert hint(s, .MoreWorkers) == "More workers than tasks cannot help"
+    go(mut s, .Tour)
+    assert hint(s, .MoreWorkers) == "" && hint(s, .TourEnd) == "Close the tour (Esc)"
+}
+
+test "each tour step fits between its section and the edge of the window" {
+    // Enough tasks to fill the chart, which leaves the least room below it.
+    let tasks: Vec<Job> = []
+    for i in 0..40 { tasks.push(Job { id: "task $i", deps: [], ticks: 5, units: 2, cost: 1, timeout: 9, retries: 0, fail_pct: 3 }) }
+    let s = opened(Flow { seed: 0, workers: 3, capacity: 9, budget: 1000, cancel: 0, tasks: move tasks })
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let scene = ui.Scene.open<Nav>(4096, 1240.0, 800.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let columns = ui.key("root").child("columns")
+    let main = columns.child("main")
+    let sections: Vec<ui.Id> = [main.child("summary"), main.child("try"), main.child("chart"), main.child("summary"), main.child("summary")]
+    for i in 0..sections.len() {
+        s.tour = i + 1
+        scene.invalidate()
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+        let .Some(card) = scene.rect_of(sections[i].child("tour").child("line").child("card")) else { assert false; return }
+        let .Some(rail) = scene.rect_of(columns.child("rail")) else { assert false; return }
+        assert card.h > 60.0 && card.y + card.h <= 800.0 && card.x + card.w <= rail.x
+        if i > 2 { continue }
+        let .Some(shown) = scene.rect_of(sections[i].child(if i == 2 { "lanes" } else { "lines" })) else { assert false; return }
+        assert card.y >= shown.y + shown.h - 0.5
+    }
 }
 
 priv fn screen(s: Viewer, columns: u16, rows: u16) -> str {

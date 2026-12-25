@@ -6,7 +6,7 @@ namespace dromograph
 pub struct Reading { file: str, trace: Trace, study: Study, tries: Vec<Try>, base: Option<u64> }
 
 /// `readings` holds the opened runs and at most one what-if, which is always last.
-/// Opened runs never change.
+/// Opened runs never change. `tour` is the step of the tour on screen, or 0 without one.
 pub struct Viewer {
     readings: Vec<Reading>
     selected: u64 = 0
@@ -17,6 +17,7 @@ pub struct Viewer {
     playing: bool = false
     beat: u64 = 0
     due_ns: u64 = 0
+    tour: u64 = 0
 }
 
 @derive(Copy)
@@ -24,7 +25,7 @@ pub enum Nav {
     Back, Next, First, Last, Switch, Play, Beat { of: u64 }, Seek { tick: u64 },
     MoreWorkers, FewerWorkers, MoreUnits, FewerUnits,
     NextSeed, PreviousSeed, NextFailure, Seed { seed: u64 }, Pool { workers: u64, capacity: u64 },
-    Reset, Tries
+    Reset, Tries, Tour, TourNext, TourBack, TourEnd
 }
 
 priv fn read(file: str, move t: Trace, base: Option<u64>) -> Reading needs { std.tasks.Tasks } {
@@ -110,7 +111,20 @@ pub fn next_failure(s: Viewer) -> Option<u64> {
     .None
 }
 
+pub const TOUR_STEPS: u64 = 5
+
+// During the tour only its own keys and the controls it highlights respond.
+priv fn responds(s: Viewer, msg: Nav) -> bool {
+    match msg {
+        .TourNext | .TourBack | .TourEnd => s.tour > 0
+        .Seed { .. } | .NextFailure => s.tour == 0 || s.tour == 4
+        .MoreWorkers | .FewerWorkers | .MoreUnits | .FewerUnits | .NextSeed | .PreviousSeed | .Pool { .. } => s.tour == 0 || s.tour == 5
+        _ => s.tour == 0
+    }
+}
+
 pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
+    if !responds(s, msg) { return }
     let last = last_event(s)
     let f = s.readings[s.selected].trace.flow.clone()
     match msg {
@@ -141,6 +155,10 @@ pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
             if s.show_tries { ensure_atlas(mut s) }
             return
         }
+        .Tour => s.tour = 1
+        .TourNext => s.tour = if s.tour == TOUR_STEPS { 0 } else { s.tour + 1 }
+        .TourBack => { if s.tour > 1 { s.tour -= 1 } }
+        .TourEnd => s.tour = 0
         .Reset => try_flow(mut s, s.readings[base_run(s)].trace.flow.clone())
         .MoreWorkers => { if f.workers < f.tasks.len() { f.workers += 1; try_flow(mut s, move f) } }
         .FewerWorkers => { if f.workers > 1 { f.workers -= 1; try_flow(mut s, move f) } }
@@ -373,6 +391,95 @@ pub fn finish_line(s: Viewer) -> str {
     let r = s.readings[s.selected]
     if r.trace.version == 1 { return "Old trace: this rate can be far off." }
     finish_sentence(r.trace.flow, odds(r.trace.flow, r.tries))
+}
+
+/// What a control does when you press it now, for its tooltip. Empty if it does nothing.
+pub fn hint(s: Viewer, msg: Nav) -> str {
+    if !responds(s, msg) { return "" }
+    let r = s.readings[s.selected]
+    let f = r.trace.flow
+    match msg {
+        .Play => if s.playing { "Pause here (Space)" } else { "Play the events in order (Space)" }
+        .First => "Go to the first event (Home)"
+        .Back => "Go back one event (left arrow)"
+        .Next => "Go to the next event (right arrow)"
+        .Last => "Go to the last event (End)"
+        .Reset => "Go back to the file as you opened it"
+        .Switch => "Show the next file, or your what-if"
+        .Tour => "Explain this window in five steps (?)"
+        .TourBack => "Go back one step (left arrow)"
+        .TourNext => if s.tour == TOUR_STEPS { "Close the tour (right arrow)" } else { "Go to the next step (right arrow)" }
+        .TourEnd => "Close the tour (Esc)"
+        .MoreWorkers => if f.workers < f.tasks.len() { "Change to ${f.workers + 1} workers" } else { "More workers than tasks cannot help" }
+        .FewerWorkers => if f.workers > 1 { "Change to ${f.workers - 1} worker${if f.workers == 2 { "" } else { "s" }}" } else { "At least 1 worker is needed" }
+        .MoreUnits | .FewerUnits => {
+            let to = next_capacity(s, f.capacity, msg is .MoreUnits)
+            if to != f.capacity { "Change to $to unit${if to == 1 { "" } else { "s" }}" }
+            else if msg is .MoreUnits { "More units cannot help" }
+            else { "The largest task needs all of these units" }
+        }
+        .NextSeed => "Open try ${(f.seed % TRIES + 1) % TRIES}"
+        .PreviousSeed => "Open try ${(f.seed % TRIES + TRIES - 1) % TRIES}"
+        .NextFailure => if next_failure(s) is .Some(seed) { "Open try $seed" } else { "" }
+        .Seed { seed } => {
+            let one = r.tries[seed]
+            if one.passed { "Try $seed passes in ${duration(f, one.finish)}" } else { "Try $seed fails" }
+        }
+        .Pool { workers, capacity } => {
+            let .Some(a) = s.atlas else { return "" }
+            let .Some(o) = odds_at(a, workers, capacity) else { return "" }
+            if o.passed == 0 { return "No try passes" }
+            "${pass_rate(o)}% pass, 95% of those within ${duration(f, o.p95)}"
+        }
+        _ => ""
+    }
+}
+
+/// What the current step of the tour says about the run on screen: a title, then lines.
+pub fn tour_text(s: Viewer) -> Vec<str> {
+    let r = s.readings[s.selected]
+    let f = r.trace.flow
+    match s.tour {
+        1 => [
+            "How often does it pass?",
+            "The top line names the workflow. Dromograph simulated it $TRIES times. Nothing ran for real.",
+            "The large line says how many of those tries pass."
+        ]
+        2 => [
+            "What happened in one try?",
+            "These lines describe try ${f.seed}, one of the $TRIES.",
+            "The slowest step is a good place to look first."
+        ]
+        3 => {
+            let lines: Vec<str> = [
+                "What decided the finish time?",
+                "The heavy line joins the steps that did.",
+                "Thin lines did not affect it."
+            ]
+            if r.study.spans.any({ one => one.launch > one.ready }) { lines.push("Amber dots are time spent waiting.") }
+            if r.study.spans.any({ one => one.ending is .Failed }) { lines.push("Red marks a failed attempt.") }
+            move lines
+        }
+        4 => {
+            let failed: u64 = 0
+            for seed in 0..100 { if !r.tries[seed].passed { failed += 1 } }
+            [
+                "Which tries fail?",
+                "Each square is one try. $failed of these 100 fail${if failed > 0 { ", in red" } else { "" }}.",
+                "Click a square to open that try.",
+                showing(s)
+            ]
+        }
+        _ => {
+            let lines: Vec<str> = [
+                "What if you change it?",
+                "Press + or − to change the workers${if only_time(f) { "" } else { " or units" }}, or click a pool size.",
+                "The file you opened stays the same."
+            ]
+            if r.base.is_some() { lines.push(changes(s)) }
+            move lines
+        }
+    }
 }
 
 /// The last eight deciding attempts, each with its ticks.

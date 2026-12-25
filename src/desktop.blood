@@ -15,6 +15,8 @@ priv const WAVES: f32 = 104.0
 priv const WAVE: f32 = 40.0
 priv const RAIL: f32 = 316.0
 priv const MARGIN: f32 = 24.0
+priv const CARD: f32 = 380.0
+priv const TIP_FADE: ui.motion.Spring = ui.motion.Spring { duration: 1.4, bounce: 0.0 }
 // The window has no title bar of its own, so leave room for its buttons.
 priv const TOP: f32 = 40.0
 priv const LANE_MIN: f32 = 20.0
@@ -157,12 +159,59 @@ priv fn draw_paper(s: Viewer, mut v: ui.View<Nav>, width: f32, height: f32) {
 @derive(Copy)
 priv struct Looks { title: ui.StyleId, body: ui.StyleId, count: ui.StyleId, quiet: ui.StyleId, vein: ui.StyleId, key: ui.StyleId }
 
-priv fn stepper(mut v: ui.View<Nav>, looks: Looks, name: str, value: str, down: Nav, up: Nav) {
-    v.row(name, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.text_box("name", name, .Fixed(72.0), .Hug, looks.quiet)
-        v.button_box("less", "−", .Fixed(28.0), .Fixed(26.0), looks.key, down)
-        v.text_box("value", value, .Fixed(64.0), .Hug, looks.count)
-        v.button_box("more", "+", .Fixed(28.0), .Fixed(26.0), looks.key, up)
+// The control under the pointer, and how far it is from the left of its row.
+@derive(Copy)
+priv struct Pointed { msg: Nav, left: f32 }
+
+priv fn note_hover(mut v: ui.View<Nav>, mut at: Option<Pointed>, msg: Nav, left: f32) {
+    let id = v.last_id()
+    if v.is_hovered(id) { at = .Some(Pointed { msg, left }) }
+}
+
+// The tooltip of a row, declared right below it. Like the tour card it takes no
+// room. It moves left if it would pass `room`, and lets clicks through.
+priv fn tip(s: Viewer, mut v: ui.View<Nav>, at: Option<Pointed>, room: f32) {
+    // This frame is always there, because only a new child of an old parent fades in.
+    v.col("tip", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0) }) { mut v =>
+        v.spacer("gap", .Fill, .Fixed(4.0))
+        v.row("line", ui.Box { w: .Fixed(room) }) { mut v =>
+            let .Some(one) = at else { return }
+            let text = hint(s, one.msg)
+            if text.is_empty() { return }
+            let font = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+            let width = v.measure_text(text, font) + 18.0
+            let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(color(BONE)), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0),
+                // The first part of the fade is invisible, so a passing pointer shows nothing.
+                fade_enter: true, transition: .Curve(TIP_FADE), opacity_window: ui.OpacityWindow { start: 0.6, end: 0.85 } })
+            let ink = v.style(ui.Style { color: .Some(color(SOOT)), font })
+            v.spacer("push", .Fixed(std.num.max(std.num.min(one.left, room - width), 0.0)), .Fixed(0.0))
+            v.row("chip", ui.Box { w: .Fixed(width), style: look }) { mut v => v.text("text", text, ink) }
+        }
+    }
+}
+
+// A button with a tooltip.
+priv fn press(s: Viewer, mut v: ui.View<Nav>, name: str, label: str, look: ui.StyleId, msg: Nav) {
+    v.col(name, ui.Box { w: .Hug }) { mut v =>
+        let under: Option<Pointed> = .None
+        v.button_styled("key", label, look, msg)
+        note_hover(mut v, mut under, msg, 0.0)
+        tip(s, mut v, under, 400.0)
+    }
+}
+
+priv fn stepper(s: Viewer, mut v: ui.View<Nav>, looks: Looks, name: str, value: str, down: Nav, up: Nav) {
+    v.col(name, ui.Box {}) { mut v =>
+        let under: Option<Pointed> = .None
+        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("name", name, .Fixed(72.0), .Hug, looks.quiet)
+            v.button_box("less", "−", .Fixed(28.0), .Fixed(26.0), looks.key, down)
+            note_hover(mut v, mut under, down, 80.0)
+            v.text_box("value", value, .Fixed(64.0), .Hug, looks.count)
+            v.button_box("more", "+", .Fixed(28.0), .Fixed(26.0), looks.key, up)
+            note_hover(mut v, mut under, up, 188.0)
+        }
+        tip(s, mut v, under, RAIL)
     }
 }
 
@@ -170,17 +219,22 @@ priv fn draw_seeds(s: Viewer, mut v: ui.View<Nav>) {
     let r = s.readings[s.selected]
     v.col("seeds", ui.Box { gap: 3.0 }) { mut v =>
         for row in 0..5 {
-            v.row_ix(row, ui.Box { gap: 3.0 }) { mut v =>
-                for column in 0..20 {
-                    let seed = row * 20 + column
-                    let here = r.trace.flow.seed == seed
-                    let passed = r.tries[seed].passed
-                    let fill = if passed { color(BONE, 0.30) } else { color(ARTERY) }
-                    let look = v.style(ui.Style { bg: .Some(if here { color(VEIN) } else { fill }), hover_bg: .Some(color(VEIN, 0.7)), radius: 2.0 })
-                    v.rect("seed$column", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: look })
-                    v.on_click(.Seed { seed })
-                    v.describe(0, "Try $seed ${if passed { "passes" } else { "fails" }}")
+            v.col_ix(row, ui.Box {}) { mut v =>
+                let under: Option<Pointed> = .None
+                v.row("line", ui.Box { gap: 3.0 }) { mut v =>
+                    for column in 0..20 {
+                        let seed = row * 20 + column
+                        let here = r.trace.flow.seed == seed
+                        let passed = r.tries[seed].passed
+                        let fill = if passed { color(BONE, 0.30) } else { color(ARTERY) }
+                        let look = v.style(ui.Style { bg: .Some(if here { color(VEIN) } else { fill }), hover_bg: .Some(color(VEIN, 0.7)), radius: 2.0 })
+                        v.rect("seed$column", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: look })
+                        v.on_click(.Seed { seed })
+                        note_hover(mut v, mut under, .Seed { seed }, column.to_f32() * 15.0)
+                        v.describe(0, "Try $seed ${if passed { "passes" } else { "fails" }}")
+                    }
                 }
+                tip(s, mut v, under, RAIL)
             }
         }
     }
@@ -203,22 +257,57 @@ priv fn draw_map(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
             for w in a.workers { v.text_box("w$w", "$w", .Fixed(cell), .Hug, across) }
         }
         for row in 0..a.capacities.len() {
-            v.row_ix(row, ui.Box { gap: 2.0, align: .Center }) { mut v =>
+            v.col_ix(row, ui.Box {}) { mut v =>
+                let under: Option<Pointed> = .None
+                v.row("line", ui.Box { gap: 2.0, align: .Center }) { mut v =>
                 if !bare { v.text_box("units", "${a.capacities[row]}", .Fixed(40.0), .Hug, small) }
-                for column in 0..columns {
-                    let at = row * columns + column
-                    let o = a.cells[at]
-                    let here = o.workers == f.workers && o.capacity == f.capacity
-                    let share = merit(a, o)
-                    let look = v.style(ui.Style {
-                        bg: .Some(ui.Color.mix_srgb(color(SMOKE), color(BONE), share * share * 0.85))
-                        color: .Some(color(if share > 0.75 { SOOT } else if o.passed == 0 { ARTERY } else { BONE }))
-                        border_w: if here || at == a.best { 2.0 } else { 0.0 }
-                        border: .Some(color(if here { VEIN } else { BONE }))
-                        font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center)
-                        radius: 2.0, pad: ui.Insets.zero()
-                    })
-                    v.button_box("c$column", if by_passes { "${o.passed * 100 / TRIES}" } else { cell_time(f, o.p95) }, .Fixed(cell), .Fixed(20.0), look, .Pool { workers: o.workers, capacity: o.capacity })
+                    for column in 0..columns {
+                        let at = row * columns + column
+                        let o = a.cells[at]
+                        let here = o.workers == f.workers && o.capacity == f.capacity
+                        let share = merit(a, o)
+                        let look = v.style(ui.Style {
+                            bg: .Some(ui.Color.mix_srgb(color(SMOKE), color(BONE), share * share * 0.85))
+                            color: .Some(color(if share > 0.75 { SOOT } else if o.passed == 0 { ARTERY } else { BONE }))
+                            border_w: if here || at == a.best { 2.0 } else { 0.0 }
+                            border: .Some(color(if here { VEIN } else { BONE }))
+                            font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center)
+                            radius: 2.0, pad: ui.Insets.zero()
+                        })
+                        v.button_box("c$column", if by_passes { "${o.passed * 100 / TRIES}" } else { cell_time(f, o.p95) }, .Fixed(cell), .Fixed(20.0), look, .Pool { workers: o.workers, capacity: o.capacity })
+                        note_hover(mut v, mut under, .Pool { workers: o.workers, capacity: o.capacity }, (if bare { 0.0 } else { 42.0 }) + column.to_f32() * (cell + 2.0))
+                    }
+                }
+                tip(s, mut v, under, RAIL)
+            }
+        }
+    }
+}
+
+// Dims a section while the tour explains another one.
+priv fn lit(s: Viewer, mut v: ui.View<Nav>, step: u64) -> ui.StyleId {
+    v.style(ui.Style { opacity: if s.tour == 0 || s.tour == step { 1.0 } else { 0.22 } })
+}
+
+// The card of the current tour step. It takes no room, so it hangs from the place
+// where it is declared and nothing on screen moves.
+priv fn draw_tour(s: Viewer, mut v: ui.View<Nav>, looks: Looks, from_right: bool) {
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(color(SMOKE)), border_w: 1.0,
+        border: .Some(color(VEIN)), radius: 8.0, pad: ui.Insets.all(14.0) })
+    let key = v.style(ui.Style { bg: .Some(color(RULE)), hover_bg: .Some(color(FAINT)), color: .Some(color(BONE)), radius: 4.0,
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0) })
+    v.col("tour", ui.Box { h: .Fixed(0.0) }) { mut v =>
+        v.spacer("gap", .Fill, .Fixed(6.0))
+        v.row("line", ui.Box {}) { mut v =>
+            if from_right { v.spacer("push", .Fill, .Fixed(0.0)) }
+            v.col("card", ui.Box { w: .Fixed(CARD), gap: 6.0, style: panel }) { mut v =>
+                v.text("step", "Tour ${s.tour} of $TOUR_STEPS", looks.vein)
+                let lines = tour_text(s)
+                for i in 0..lines.len() { v.text("line$i", lines[i], if i == 0 { looks.title } else { looks.body }) }
+                v.row("moves", ui.Box { gap: 8.0 }) { mut v =>
+                    if s.tour > 1 { press(s, mut v, "back", "Back", key, .TourBack) }
+                    press(s, mut v, "next", if s.tour == TOUR_STEPS { "Finish" } else { "Next" }, key, .TourNext)
+                    if s.tour < TOUR_STEPS { press(s, mut v, "end", "End tour", key, .TourEnd) }
                 }
             }
         }
@@ -229,17 +318,24 @@ priv fn draw_rail(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
     let r = s.readings[s.selected]
     let f = r.trace.flow
     v.col("rail", ui.Box { w: .Fixed(RAIL), gap: 7.0 }) { mut v =>
-        v.text("change", "Try a change", looks.title)
-        stepper(mut v, looks, "workers", "${f.workers}", .FewerWorkers, .MoreWorkers)
-        if !only_time(f) { stepper(mut v, looks, "units", "${f.capacity}", .FewerUnits, .MoreUnits) }
-        stepper(mut v, looks, "try", "${f.seed}", .PreviousSeed, .NextSeed)
+        let limits = lit(s, mut v, 5)
+        v.col("limits", ui.Box { gap: 7.0, style: limits }) { mut v =>
+            v.text("change", "Try a change", looks.title)
+            stepper(s, mut v, looks, "workers", "${f.workers}", .FewerWorkers, .MoreWorkers)
+            if !only_time(f) { stepper(s, mut v, looks, "units", "${f.capacity}", .FewerUnits, .MoreUnits) }
+            stepper(s, mut v, looks, "try", "${f.seed}", .PreviousSeed, .NextSeed)
+        }
         v.spacer("s1", .Fill, .Fixed(8.0))
-        v.text("tries", "Simulated tries 0 to 99", looks.title)
-        v.text("legend", "Red tries fail. Click one to open it.", looks.quiet)
-        draw_seeds(s, mut v)
-        if next_failure(s).is_some() { v.button_styled("failure", "Show the next failing try", looks.key, .NextFailure) }
+        let squares = lit(s, mut v, 4)
+        v.col("squares", ui.Box { gap: 7.0, style: squares }) { mut v =>
+            v.text("tries", "Simulated tries 0 to 99", looks.title)
+            v.text("legend", "Red tries fail. Click one to open it.", looks.quiet)
+            draw_seeds(s, mut v)
+            if next_failure(s).is_some() { press(s, mut v, "failure", "Show the next failing try", looks.key, .NextFailure) }
+        }
         v.spacer("s2", .Fill, .Fixed(8.0))
-        draw_map(s, mut v, looks)
+        let sizes = lit(s, mut v, 5)
+        v.col("sizes", ui.Box { gap: 7.0, style: sizes }) { mut v => draw_map(s, mut v, looks) }
     }
 }
 
@@ -264,36 +360,62 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
     let room = std.num.max(v.height() - TOP - MARGIN - 330.0, 160.0)
     let paper = std.num.min(room, waves(s) + 12.0 + LANE_MAX * r.trace.flow.tasks.len().to_f32())
     v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
-        v.key(.Left, ui.Mods {}, .Back)
-        v.key(.Right, ui.Mods {}, .Next)
+        v.key(.Left, ui.Mods {}, if s.tour > 0 { .TourBack } else { .Back })
+        v.key(.Right, ui.Mods {}, if s.tour > 0 { .TourNext } else { .Next })
+        v.key(.Escape, ui.Mods {}, .TourEnd)
+        // Most keyboards need shift for a question mark.
+        v.key(.Char { ch: '?' }, ui.Mods { shift: true }, .Tour)
+        v.key(.Char { ch: '?' }, ui.Mods {}, .Tour)
         v.key(.Home, ui.Mods {}, .First)
         v.key(.End, ui.Mods {}, .Last)
         v.key(.Space, ui.Mods {}, .Play)
         v.row("columns", ui.Box { h: .Fill, gap: 32.0 }) { mut v =>
             v.col("main", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
-                v.text("run", heading(s), looks.title)
-                if !from.is_empty() { v.text("origin", from, looks.quiet) }
-                v.text("title", pass_headline(s), verdict)
-                v.describe_heading()
-                if !finish.is_empty() { v.text("finish", finish, looks.quiet) }
-                v.text("shown", "${showing(s)}   event ${s.cursor + 1}/${r.trace.events.len()}", if r.study.passed { looks.body } else { failed })
-                v.text("slowest", slowest_step(r.trace, r.study), looks.body)
-                if r.base.is_some() { v.text("changes", changes(s), looks.vein) } else { v.text("best", best_case(r.trace, r.study), looks.quiet) }
-                draw_paper(s, mut v, width, paper)
-                v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
-                    v.button_styled("play", if s.playing { "Pause" } else { "Play" }, looks.key, .Play)
-                    v.button_styled("first", "Start", looks.key, .First)
-                    v.button_styled("prev", "Previous", looks.key, .Back)
-                    v.button_styled("next", "Next", looks.key, .Next)
-                    v.button_styled("last", "End", looks.key, .Last)
-                    if r.base.is_some() { v.button_styled("reset", "Undo changes", looks.key, .Reset) }
-                    if s.readings.len() > 1 { v.button_styled("switch", "Next file", looks.key, .Switch) }
+                let summary = lit(s, mut v, 1)
+                v.col("summary", ui.Box {}) { mut v =>
+                    if s.tour >= 4 { draw_tour(s, mut v, looks, true) }
+                    v.col("lines", ui.Box { gap: 6.0, style: summary }) { mut v =>
+                        v.text("run", heading(s), looks.title)
+                        if !from.is_empty() { v.text("origin", from, looks.quiet) }
+                        v.text("title", pass_headline(s), verdict)
+                        v.describe_heading()
+                        if !finish.is_empty() { v.text("finish", finish, looks.quiet) }
+                    }
+                    if s.tour == 1 { draw_tour(s, mut v, looks, false) }
                 }
-                v.text("event", event_line(s), looks.title)
-                v.text("diagnosis", diagnosis(s), looks.body)
-                let info = details(s)
-                for i in 0..info.len() { v.text("detail$i", info[i], looks.quiet) }
-                v.text("chain", "Decided by  ${chain_text(s)}", looks.body)
+                let one_try = lit(s, mut v, 2)
+                v.col("try", ui.Box {}) { mut v =>
+                    v.col("lines", ui.Box { gap: 6.0, style: one_try }) { mut v =>
+                        v.text("shown", "${showing(s)}   event ${s.cursor + 1}/${r.trace.events.len()}", if r.study.passed { looks.body } else { failed })
+                        v.text("slowest", slowest_step(r.trace, r.study), looks.body)
+                        if r.base.is_some() { v.text("changes", changes(s), looks.vein) } else { v.text("best", best_case(r.trace, r.study), looks.quiet) }
+                    }
+                    if s.tour == 2 { draw_tour(s, mut v, looks, false) }
+                }
+                let chart = lit(s, mut v, 3)
+                v.col("chart", ui.Box {}) { mut v =>
+                    v.col("lanes", ui.Box { style: chart }) { mut v => draw_paper(s, mut v, width, paper) }
+                    if s.tour == 3 { draw_tour(s, mut v, looks, false) }
+                }
+                // The tour has no step for these.
+                let rest = lit(s, mut v, 0)
+                v.col("event", ui.Box { gap: 6.0, style: rest }) { mut v =>
+                    v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+                        press(s, mut v, "play", if s.playing { "Pause" } else { "Play" }, looks.key, .Play)
+                        press(s, mut v, "first", "Start", looks.key, .First)
+                        press(s, mut v, "prev", "Previous", looks.key, .Back)
+                        press(s, mut v, "next", "Next", looks.key, .Next)
+                        press(s, mut v, "last", "End", looks.key, .Last)
+                        if r.base.is_some() { press(s, mut v, "reset", "Undo changes", looks.key, .Reset) }
+                        if s.readings.len() > 1 { press(s, mut v, "switch", "Next file", looks.key, .Switch) }
+                        press(s, mut v, "tour", "Tour", looks.key, .Tour)
+                    }
+                    v.text("event", event_line(s), looks.title)
+                    v.text("diagnosis", diagnosis(s), looks.body)
+                    let info = details(s)
+                    for i in 0..info.len() { v.text("detail$i", info[i], looks.quiet) }
+                    v.text("chain", "Decided by  ${chain_text(s)}", looks.body)
+                }
             }
             draw_rail(s, mut v, looks)
         }

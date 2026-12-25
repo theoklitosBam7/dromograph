@@ -87,6 +87,8 @@ Error messages go to stderr, so redirected output never contains them. They name
 
 ## Viewing runs
 
+New to the window? Press the Tour button or `?` for five short steps that explain the run on screen. The left and right arrows move between the steps, and `Esc` ends the tour. Only the highlighted controls respond until then. Changes you make in the last two steps stay as a what-if.
+
 Both viewers open with the same lines as `explain`. A file that is not from GitHub Actions has no repository, so its file name is the title. Its times are in ticks, such as `t+34` for a point in time. An imported run uses hours, minutes and seconds.
 
 Below that, the viewers draw one lane per task on the simulated clock:
@@ -112,7 +114,10 @@ Changing the workers, units or try simulates the workflow again as a what-if, on
 | All tries and pool sizes | `f`, then click a try or a size | Always shown; click a try or a size |
 | Undo the what-if | `0` | Undo changes |
 | Next file, including the what-if | `r` | Next file |
+| Start or end the tour | | Tour or `?`, then End tour or `Esc` |
 | Quit | `q` | Close the window |
+
+In the window, rest the pointer on a button, a try or a pool size to see what a click does, with its key if it has one. On a try or a pool size, the tooltip also shows the result.
 
 Units move to the next capacity in the pool size table, which can be more than one unit away. An imported run has no real units, costs or budget, so Dromograph hides them. They appear if you give a task other `units` or another `cost` in the file, or set `capacity` below the number of tasks.
 
@@ -365,6 +370,8 @@ Build before the smoke tests, because they run the built program.
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |
 | Threaded and inline sweeps | Identical results for one workflow |
 | Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout, also with waits for a runner and for an import with its repository name |
+| Headless tooltip tests | A tooltip below its button that moves nothing, text that follows the state, and none on a control that the tour blocks |
+| Headless tour tests | The Tour button, arrows and `Esc`, one highlighted and one dimmed control, a layout that does not move, and all five cards inside a 1240×800 window with a full chart |
 | Time formats | Clock times and durations for an import, ticks for other workflows, and refusal of a `source` with control characters |
 | Smoke tests | Saved traces of versions 1 and 2, the failure draw and the choice of recorded attempts against a separate Python version, trace files with six competing writers, MCP requests and limits, reports, SVG export, the import of synthetic GitHub Actions runs with every kind of recorded attempt, its warnings and refusals, its repository name and what happens without one, errors on stderr with an empty stdout and the next command, `--help`, and the terminal viewer when its pseudo-terminal closes |
 
