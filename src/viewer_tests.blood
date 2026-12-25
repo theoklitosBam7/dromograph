@@ -211,6 +211,98 @@ test "each tour step fits between its section and the edge of the window" {
     }
 }
 
+// `mac` waits for a runner in one attempt and gets none in another, so it is the job to fix first.
+priv fn waiting() -> Flow {
+    sourced([
+        job("setup", 7), Job { deps: ["setup"], ..job("test", 60) },
+        Job { deps: ["setup", "test"], history: [Recorded { wait: 30, run: 100, passed: true }, Recorded { wait: 900, run: 0, passed: false }], ..job("mac", 1) },
+        Job { deps: ["mac"], ..job("publish", 2) }
+    ])
+}
+
+test "job changes add up in one what-if and never change the opened run" {
+    let s = opened(waiting())
+    let before = std.json.encode(s.readings[0].trace)
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let .Some(old) = s.atlas else { assert false; return }
+    let slowest = old.cells[old.best].p95
+    assert chosen_job(s) == 2 && what_if(s) == "" && comparison(s).is_empty()
+    go(mut s, .Runner)
+    assert what_if(s) == "What if mac gets a runner at once?"
+    assert pass_headline(s).starts_with("All 1000") && comparison(s)[0].after == "100.0%"
+    // The pool map must follow the change: 7 + 60 + 100 + 2, without the wait of 30.
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let .Some(new) = s.atlas else { assert false; return }
+    assert slowest == 199 && new.cells[new.best].p95 == 169
+    go(mut s, .Need { of: 1 })
+    go(mut s, .Job { task: 1 })
+    go(mut s, .LessTime)
+    assert what_if(s) == "What if mac gets a runner at once and does not need test; test takes 90% of its time?"
+    // Workers and tries keep the changes to jobs.
+    go(mut s, .FewerWorkers)
+    go(mut s, .NextSeed)
+    assert s.readings.len() == 2 && s.readings[1].edits.len() == 2 && s.readings[1].trace.flow.tasks[2].deps == ["setup"]
+    assert std.json.encode(s.readings[0].trace) == before
+    go(mut s, .Reset)
+    assert s.readings.len() == 1 && what_if(s) == ""
+}
+
+test "steps back and forth return to the opened job" {
+    let s = opened(waiting())
+    go(mut s, .Job { task: 0 })
+    // Seven seconds would drift if each step rounded the last one.
+    for _ in 0..12 { go(mut s, .LessTime) }
+    assert edit_of(s, 0).time == 10 && hint(s, .LessTime) == "10% is the least time"
+    for _ in 0..9 { go(mut s, .MoreTime) }
+    assert s.readings.len() == 1
+    // This job has no waits and no failures to remove.
+    go(mut s, .Runner)
+    go(mut s, .Failures)
+    assert s.readings.len() == 1
+    // A failing try costs less here, because `publish` is blocked. An import hides that.
+    go(mut s, .NextFailure)
+    assert s.readings[1].study.spent < s.readings[0].study.spent && !changes(s).contains("cost")
+}
+
+test "a click on a name in the chart chooses the job to change" {
+    let s = opened(waiting())
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let scene = ui.Scene.open<Nav>(1024, 1240.0, 800.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let columns = ui.key("root").child("columns")
+    let .Some(paper) = scene.rect_of(columns.child("main").child("chart").child("lanes").child("paper")) else { assert false; return }
+    let end = s.cursor
+    // An import has one wave of 40 points and 24 points for the axis above its lanes of 34.
+    let y = paper.y + 64.0 + 34.0 + 17.0
+    scene.input_with(mut s, .Down { x: paper.x + 20.0, y }, draw_desktop, dispatch)
+    scene.input_with(mut s, .Up { x: paper.x + 20.0, y }, draw_desktop, dispatch)
+    assert chosen_job(s) == 1 && s.cursor == end
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let one = columns.child("rail").child("job")
+    scene.input_with(mut s, .Activate(one.child("time").child("line").child("less")), draw_desktop, dispatch)
+    assert edit_of(s, 1).time == 90
+    // `test` has no waits, so it has no control for them.
+    assert scene.rect_of(one.child("runner")).is_none()
+}
+
+test "the right column fits for a job with many needs" {
+    let names: Vec<str> = []
+    let tasks: Vec<Job> = []
+    for i in 0..30 { names.push("task $i"); tasks.push(Job { cost: 0, ..job("task $i", 5, 1 + i % 3) }) }
+    tasks.push(Job { deps: move names, fail_pct: 20, history: [Recorded { wait: 9, run: 0, passed: false }, Recorded { wait: 1, run: 1, passed: false }, Recorded { wait: 1, run: 1, passed: true }], ..job("last", 1) })
+    let s = opened(Flow { seed: 0, workers: 3, capacity: 9, budget: 1000, cancel: 0, tasks: move tasks })
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    go(mut s, .Job { task: 30 })
+    let scene = ui.Scene.open<Nav>(4096, 1240.0, 800.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let .Some(sizes) = scene.rect_of(ui.key("root").child("columns").child("rail").child("sizes")) else { assert false; return }
+    assert sizes.y + sizes.h <= 800.0
+}
+
 priv fn screen(s: Viewer, columns: u16, rows: u16) -> str {
     let app = tui.TestApp.new<Nav>(columns, rows)
     let _ = app.draw { mut v => draw_terminal(s, mut v) }

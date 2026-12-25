@@ -91,12 +91,14 @@ priv fn draw_lanes(s: Viewer, mut v: ui.View<Nav>, p: Plot) {
     let r = s.readings[s.selected]
     let current = r.trace.events[s.cursor].task
     let now = now_tick(s)
+    let chosen = chosen_job(s)
     for i in p.first..p.last {
         let y = p.lanes + p.row * (i - p.first).to_f32()
         if i == current { mark(mut v, 0.0 - 8.0, y, p.left + p.width + STATUS + 8.0, p.row, color(SMOKE), 4.0) }
         let state = status(s, i)
         let text = y + (p.row - 16.0) / 2.0
-        note(mut v, shorten(r.trace.flow.tasks[i].id, ((p.left - 12.0) / LETTER).to_u64()), 0.0, text, p.left - 12.0, color(if i == current { BONE } else { ASH }))
+        let ink = if i == chosen { VEIN } else if i == current { BONE } else { ASH }
+        note(mut v, shorten(r.trace.flow.tasks[i].id, ((p.left - 12.0) / LETTER).to_u64()), 0.0, text, p.left - 12.0, color(ink))
         note(mut v, state, p.left + p.width + 12.0, text, STATUS, color(status_color(state)))
     }
     for one in r.study.spans {
@@ -129,6 +131,25 @@ priv fn draw_lanes(s: Viewer, mut v: ui.View<Nav>, p: Plot) {
     }
 }
 
+// Clear buttons over the painted names, to choose the job to change.
+priv fn draw_names(s: Viewer, mut v: ui.View<Nav>, p: Plot) {
+    let look = v.style(ui.Style { hover_bg: .Some(color(BONE, 0.02)), radius: 4.0 })
+    let width = p.left - 12.0
+    v.col("names", ui.Box { w: .Fixed(width) }) { mut v =>
+        v.spacer("top", .Fill, .Fixed(p.lanes))
+        for i in p.first..p.last {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                let under: Option<Pointed> = .None
+                v.rect("name", ui.Box { w: .Fixed(width), h: .Fixed(p.row), style: look })
+                v.on_click(.Job { task: i })
+                note_hover(mut v, mut under, .Job { task: i }, 0.0)
+                v.describe(0, "Change ${s.readings[s.selected].trace.flow.tasks[i].id}")
+                tip(s, mut v, under, 400.0)
+            }
+        }
+    }
+}
+
 priv fn draw_paper(s: Viewer, mut v: ui.View<Nav>, width: f32, height: f32) {
     let p = plot_for(s, width, height)
     let r = s.readings[s.selected]
@@ -153,11 +174,12 @@ priv fn draw_paper(s: Viewer, mut v: ui.View<Nav>, width: f32, height: f32) {
             .Some(.Seek { tick: (ratio * p.scale.to_f32() + 0.5).to_u64() })
         }
         v.describe(0, "${headline(r.trace, r.study)}. ${event_line(s)}")
+        draw_names(s, mut v, p)
     }
 }
 
 @derive(Copy)
-priv struct Looks { title: ui.StyleId, body: ui.StyleId, count: ui.StyleId, quiet: ui.StyleId, vein: ui.StyleId, key: ui.StyleId }
+priv struct Looks { title: ui.StyleId, body: ui.StyleId, count: ui.StyleId, quiet: ui.StyleId, vein: ui.StyleId, key: ui.StyleId, off: ui.StyleId }
 
 // The control under the pointer, and how far it is from the left of its row.
 @derive(Copy)
@@ -215,6 +237,73 @@ priv fn stepper(s: Viewer, mut v: ui.View<Nav>, looks: Looks, name: str, value: 
     }
 }
 
+// A button that shows which of two states a job is in.
+priv fn choice(s: Viewer, mut v: ui.View<Nav>, looks: Looks, name: str, value: str, msg: Nav) {
+    v.col(name, ui.Box {}) { mut v =>
+        let under: Option<Pointed> = .None
+        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("name", name, .Fixed(72.0), .Hug, looks.quiet)
+            v.button_box("key", value, .Fixed(136.0), .Fixed(26.0), looks.key, msg)
+            note_hover(mut v, mut under, msg, 80.0)
+        }
+        tip(s, mut v, under, RAIL)
+    }
+}
+
+priv const NEED: f32 = 24.0
+
+// How many rows of needs fit in the right column. The rest of it is 486 points high,
+// and each optional part below adds to that.
+priv fn need_rows(s: Viewer, height: f32) -> u64 {
+    let j = s.readings[base_run(s)].trace.flow.tasks[chosen_job(s)]
+    let used: f32 = 486.0
+    if !only_time(s.readings[s.selected].trace.flow) { used += 33.0 }
+    if has_waits(j) { used += 33.0 }
+    if has_failures(j) { used += 33.0 }
+    if s.atlas is .Some(a) { used += 22.0 * a.capacities.len().to_f32() }
+    std.num.max((height - 6.0 - used) / (NEED + 7.0), 1.0).to_u64()
+}
+
+// The needs of the chosen job, as many as fit in `rows`.
+priv fn draw_needs(s: Viewer, mut v: ui.View<Nav>, looks: Looks, rows: u64) {
+    let e = edit_of(s, chosen_job(s))
+    let deps = s.readings[base_run(s)].trace.flow.tasks[e.task].deps
+    if deps.is_empty() { v.text("alone", "It needs no other job.", looks.quiet); return }
+    let across: u64 = if deps.len() > 2 { 2 } else { 1 }
+    let shown = std.num.min(deps.len(), rows * across)
+    let hidden = deps.len() - shown
+    v.text("needs", if hidden > 0 { "It needs (first $shown of ${deps.len()}):" } else { "It needs:" }, looks.quiet)
+    let width = if across == 1 { RAIL } else { (RAIL - 4.0) / 2.0 }
+    for row in 0..(shown + across - 1) / across {
+        v.col_ix(row, ui.Box {}) { mut v =>
+            let under: Option<Pointed> = .None
+            v.row("line", ui.Box { gap: 4.0 }) { mut v =>
+                for column in 0..across {
+                    let at = row * across + column
+                    if at >= shown { continue }
+                    let off = e.skipped.contains(deps[at])
+                    let name = shorten(deps[at], if across == 1 { 38 } else { 17 })
+                    v.button_box("need$column", "${if off { "✗" } else { "✓" }} $name", .Fixed(width), .Fixed(NEED), if off { looks.off } else { looks.key }, .Need { of: at })
+                    note_hover(mut v, mut under, .Need { of: at }, column.to_f32() * (width + 4.0))
+                    v.describe(0, "${deps[at]}, ${if off { "not needed" } else { "needed" }}")
+                }
+            }
+            tip(s, mut v, under, RAIL)
+        }
+    }
+}
+
+priv fn draw_job(s: Viewer, mut v: ui.View<Nav>, looks: Looks, rows: u64) {
+    let e = edit_of(s, chosen_job(s))
+    let j = s.readings[base_run(s)].trace.flow.tasks[e.task]
+    v.text("job", "Change a job", looks.title)
+    v.text("name", shorten(j.id, 44), looks.vein)
+    stepper(s, mut v, looks, "time", "${e.time}%", .LessTime, .MoreTime)
+    if has_waits(j) { choice(s, mut v, looks, "runner", if e.at_once { "at once" } else { "as recorded" }, .Runner) }
+    if has_failures(j) { choice(s, mut v, looks, "failures", if e.no_failures { "none" } else if j.history.is_empty() { "${j.fail_pct}%" } else { "as recorded" }, .Failures) }
+    draw_needs(s, mut v, looks, rows)
+}
+
 priv fn draw_seeds(s: Viewer, mut v: ui.View<Nav>) {
     let r = s.readings[s.selected]
     v.col("seeds", ui.Box { gap: 3.0 }) { mut v =>
@@ -251,6 +340,8 @@ priv fn draw_map(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
     let small = v.style(ui.Style { color: .Some(color(ASH)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right) })
     let across = v.style(ui.Style { color: .Some(color(ASH)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center) })
     let cell = std.num.min((RAIL - (if bare { 0.0 } else { 52.0 })) / columns.to_f32() - 2.0, 46.0)
+    // Nine rows, the most there can be, must fit below a job with every control.
+    let tall: f32 = if a.capacities.len() > 8 { 17.0 } else { 20.0 }
     v.col("map", ui.Box { gap: 2.0 }) { mut v =>
         v.row("workers", ui.Box { gap: 2.0 }) { mut v =>
             if !bare { v.text_box("corner", "", .Fixed(40.0), .Hug, small) }
@@ -274,7 +365,7 @@ priv fn draw_map(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
                             font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center)
                             radius: 2.0, pad: ui.Insets.zero()
                         })
-                        v.button_box("c$column", if by_passes { "${o.passed * 100 / TRIES}" } else { cell_time(f, o.p95) }, .Fixed(cell), .Fixed(20.0), look, .Pool { workers: o.workers, capacity: o.capacity })
+                        v.button_box("c$column", if by_passes { "${o.passed * 100 / TRIES}" } else { cell_time(f, o.p95) }, .Fixed(cell), .Fixed(tall), look, .Pool { workers: o.workers, capacity: o.capacity })
                         note_hover(mut v, mut under, .Pool { workers: o.workers, capacity: o.capacity }, (if bare { 0.0 } else { 42.0 }) + column.to_f32() * (cell + 2.0))
                     }
                 }
@@ -317,6 +408,7 @@ priv fn draw_tour(s: Viewer, mut v: ui.View<Nav>, looks: Looks, from_right: bool
 priv fn draw_rail(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
     let r = s.readings[s.selected]
     let f = r.trace.flow
+    let needs = need_rows(s, v.height())
     v.col("rail", ui.Box { w: .Fixed(RAIL), gap: 7.0 }) { mut v =>
         let limits = lit(s, mut v, 5)
         v.col("limits", ui.Box { gap: 7.0, style: limits }) { mut v =>
@@ -325,6 +417,9 @@ priv fn draw_rail(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
             if !only_time(f) { stepper(s, mut v, looks, "units", "${f.capacity}", .FewerUnits, .MoreUnits) }
             stepper(s, mut v, looks, "try", "${f.seed}", .PreviousSeed, .NextSeed)
         }
+        v.spacer("s0", .Fill, .Fixed(8.0))
+        let one = lit(s, mut v, 5)
+        v.col("job", ui.Box { gap: 7.0, style: one }) { mut v => draw_job(s, mut v, looks, needs) }
         v.spacer("s1", .Fill, .Fixed(8.0))
         let squares = lit(s, mut v, 4)
         v.col("squares", ui.Box { gap: 7.0, style: squares }) { mut v =>
@@ -336,6 +431,24 @@ priv fn draw_rail(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
         v.spacer("s2", .Fill, .Fixed(8.0))
         let sizes = lit(s, mut v, 5)
         v.col("sizes", ui.Box { gap: 7.0, style: sizes }) { mut v => draw_map(s, mut v, looks) }
+    }
+}
+
+// One column for each result, to keep the chart as high as possible.
+priv fn draw_comparison(mut v: ui.View<Nav>, looks: Looks, rows: Vec<Compared>) {
+    v.row("comparison", ui.Box { gap: 20.0 }) { mut v =>
+        v.col("when", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            v.text("head", "in all tries", looks.quiet)
+            v.text("before", "now", looks.quiet)
+            v.text("after", "changed", looks.vein)
+        }
+        for i in 0..rows.len() {
+            v.col_ix(i, ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.text("head", rows[i].name, looks.quiet)
+                v.text("before", rows[i].before, looks.body)
+                v.text("after", rows[i].after, looks.vein)
+            }
+        }
     }
 }
 
@@ -351,14 +464,21 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
         vein: v.style(ui.Style { font: mono, color: .Some(color(VEIN)) })
         key: v.style(ui.Style { bg: .Some(color(SMOKE)), hover_bg: .Some(color(RULE)), color: .Some(color(BONE)), radius: 4.0,
             font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0) })
+        off: v.style(ui.Style { bg: .Some(color(SOOT)), hover_bg: .Some(color(RULE)), color: .Some(color(VEIN)), radius: 4.0,
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0) })
     }
     let verdict = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(color(BONE)) })
     let failed = v.style(ui.Style { font: mono, color: .Some(color(ARTERY)) })
     let from = origin(r.trace.flow)
     let finish = finish_line(s)
     let fixes = fix_lines(r.trace.flow, r.focus)
+    let asked = what_if(s)
+    let rows = comparison(s)
+    // The comparison replaces the line about the finish time, unless that is a warning.
+    if !rows.is_empty() && r.trace.version > 1 { finish = "" }
+    let extra = (if rows.is_empty() { 0.0 } else { 40.0 }) + (if asked.is_empty() { 0.0 } else { 20.0 })
     let width = v.width() - 2.0 * MARGIN - RAIL - 32.0
-    let room = std.num.max(v.height() - TOP - MARGIN - 336.0 - 20.0 * fixes.len().to_f32(), 160.0)
+    let room = std.num.max(v.height() - TOP - MARGIN - 336.0 - 20.0 * fixes.len().to_f32() - extra, 160.0)
     let paper = std.num.min(room, waves(s) + 12.0 + LANE_MAX * r.trace.flow.tasks.len().to_f32())
     v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
         v.key(.Left, ui.Mods {}, if s.tour > 0 { .TourBack } else { .Back })
@@ -380,6 +500,8 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
                         if !from.is_empty() { v.text("origin", from, looks.quiet) }
                         v.text("title", pass_headline(s), verdict)
                         v.describe_heading()
+                        if !asked.is_empty() { v.text("asked", asked, looks.vein) }
+                        if !rows.is_empty() { draw_comparison(mut v, looks, rows) }
                         if !finish.is_empty() { v.text("finish", finish, looks.quiet) }
                         for i in 0..fixes.len() { v.text("fix$i", fixes[i], looks.body) }
                     }

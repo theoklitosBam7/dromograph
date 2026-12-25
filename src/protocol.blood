@@ -8,6 +8,21 @@ priv fn trace_schema() -> str {
     r#"{"type":"object","properties":{"version":{"enum":[1,2,3]},"flow":"FLOW","events":{"type":"array","maxItems":256,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":0},"task":{"type":"integer","minimum":0},"attempt":{"type":"integer","minimum":0},"active":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"spent":{"type":"integer","minimum":0},"state":{"type":"string"}},"required":["tick","task","attempt","active","units","spent","state"],"additionalProperties":false}}},"required":["version","flow","events"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema())
 }
 
+priv fn what_if_schema() -> str {
+    r#"{"type":"object","properties":{"flow":"FLOW","job":{"type":"string","maxLength":100},"time":{"type":"integer","minimum":10,"maximum":200},"at_once":{"type":"boolean"},"no_failures":{"type":"boolean"},"skip":{"type":"array","items":{"type":"string"},"maxItems":32}},"required":["flow","job"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema())
+}
+
+/// The arguments of `what_if`. `job` and `skip` are complete names.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Question {
+    flow: Flow, job: str
+    @std.Json(omit_empty) time: Option<u64> = .None
+    @std.Json(omit_empty) at_once: Option<bool> = .None
+    @std.Json(omit_empty) no_failures: Option<bool> = .None
+    @std.Json(omit_empty) skip: Vec<str> = []
+}
+
 @derive(Copy, std.Json)
 priv struct Verdict { valid: bool }
 
@@ -63,6 +78,24 @@ priv fn forecast(f: Flow) -> Forecast needs { std.tasks.Tasks } {
         sizes: map.cells.clone(), failing_seeds: failing_seeds(all), fix_first: fix_first(f, focus) }
 }
 
+/// All tries before and after a change to one job. `fix_first` is for the changed workflow.
+@derive(std.Json)
+priv struct Answer { question: str, tries: u64, before: Odds, after: Odds, fix_first: FixFirst }
+
+priv fn answer(q: Question) -> Answer needs { std.tasks.Tasks } fails { Refusal } {
+    let task = index_of(q.flow, q.job)
+    if task == q.flow.tasks.len() { fail Refusal { message: "No job has this name" } }
+    let e = Edit { task, time: q.time ?? 100, at_once: q.at_once ?? false, no_failures: q.no_failures ?? false, skipped: q.skip.clone() }
+    check_edit(q.flow, e)?
+    let changed = q.flow.clone()
+    changed.tasks[task] = changed_job(q.flow.tasks[task], e)
+    let (all, focus) = survey(changed, VERSION)
+    Answer { question: question(q.flow, [move e]), tries: TRIES, before: odds(q.flow, tries(q.flow, VERSION)),
+        after: odds(changed, all), fix_first: fix_first(changed, focus) }
+}
+
+priv fn flow_problem(f: Flow) -> str { if f.tasks.len() > 32 { "Maximum 32 tasks" } else { validate(f) } }
+
 priv fn handle(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.tasks.Tasks } fails { mcp.Error } {
     if call.name == "replay" {
         let t = call.decode<Trace>() ?? return mcp.Tool.Result.error("Invalid inline trace")
@@ -71,9 +104,15 @@ priv fn handle(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.tasks.Tasks }
         }
         return mcp.Tool.Result.structured(Verdict { valid: true })?
     }
+    if call.name == "what_if" {
+        let q = call.decode<Question>() ?? return mcp.Tool.Result.error("Invalid inline workflow or change")
+        let problem = flow_problem(q.flow)
+        if problem != "" { return mcp.Tool.Result.error(problem) }
+        let found = answer(q) catch { Refusal { message } => return mcp.Tool.Result.error(message) }
+        return mcp.Tool.Result.structured(found)?
+    }
     let f = call.decode<Flow>() ?? return mcp.Tool.Result.error("Invalid inline workflow")
-    if f.tasks.len() > 32 { return mcp.Tool.Result.error("Maximum 32 tasks") }
-    let problem = validate(f)
+    let problem = flow_problem(f)
     if problem != "" { return mcp.Tool.Result.error(problem) }
     if call.name == "validate" { return mcp.Tool.Result.structured(Verdict { valid: true })? }
     if call.name == "forecast" { return mcp.Tool.Result.structured(forecast(f))? }
@@ -93,6 +132,7 @@ pub fn serve() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
             mcp.Tool.new("simulate", "Return a deterministic simulated trace.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("explain", "Simulate an inline workflow and list the attempts that decided its finish time, with the reason each one started when it did.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("forecast", "Simulate an inline workflow with 1000 seeds at every useful worker count and capacity. Returns pass counts out of 1000, finish ticks, the smallest best pool, the first 20 failing seeds and fix_first: which job fails the most tries, and which takes the most time in passing ones. Pass rates are estimates, usually within 3 points for the simulated model.", mcp.Schema.parse(flow_schema())?),
+            mcp.Tool.new("what_if", "Change one job of an inline workflow and compare 1000 simulated tries before and after. Use this to test a fix instead of editing history, because edited history gives every try different random draws. Give the complete job name and at least one change: time is the new run time in percent of the present one, at_once removes recorded waits for a runner, no_failures removes its failures, and skip lists needs to remove. Returns pass counts out of 1000, finish ticks, and fix_first for the changed workflow. The results are estimates.", mcp.Schema.parse(what_if_schema())?),
             mcp.Tool.new("replay", "Check an inline trace, version 1, 2 or 3.", mcp.Schema.parse(trace_schema())?)
         ])?
         let config = mcp.Session.Config.new("dromograph", "0.1.0")

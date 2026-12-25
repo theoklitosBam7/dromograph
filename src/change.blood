@@ -1,0 +1,156 @@
+namespace dromograph
+
+pub const TIME_MIN: u64 = 10
+pub const TIME_MAX: u64 = 200
+
+/// What to change in one job. `time` is in percent of its recorded time. `skipped`
+/// names the needs it no longer has.
+@derive(Eq)
+pub struct Edit {
+    task: u64
+    time: u64 = 100
+    at_once: bool = false
+    no_failures: bool = false
+    skipped: Vec<str> = []
+}
+
+pub fn is_empty_edit(e: Edit) -> bool { e.time == 100 && !e.at_once && !e.no_failures && e.skipped.is_empty() }
+
+/// Whether the job has recorded waits for a runner that `at_once` can remove.
+pub fn has_waits(j: Job) -> bool { j.history.any({ past => past.wait > 0 }) }
+
+/// Whether the job can fail on a runner, so that `no_failures` changes something.
+pub fn has_failures(j: Job) -> bool {
+    if j.history.is_empty() { return j.fail_pct > 0 }
+    j.history.any({ past => past.run > 0 && !past.passed })
+}
+
+priv fn scaled(ticks: u64, percent: u64) -> u64 { std.num.clamp(ticks * percent / 100, 1, TICKS_MAX) }
+
+/// The job after the change. Each try selects a recorded attempt by its position, so
+/// attempts are replaced in place and never added, removed or moved. Then every try
+/// repeats the same attempts as before, and only the change can alter the result.
+pub fn changed_job(j: Job, e: Edit) -> Job {
+    let result = j.clone()
+    let passes = j.history.filter { past => past.passed }
+    let used: u64 = 0
+    for past in mut result.history {
+        let lost = past.run == 0
+        if !past.passed && (if lost { e.at_once } else { e.no_failures }) {
+            // Without any recorded pass, the job takes the time of the imported run.
+            past = if passes.is_empty() { Recorded { wait: 0, run: j.ticks, passed: true } } else { passes[used % passes.len()] }
+            used += 1
+        }
+        if e.at_once && past.run > 0 { past.wait = 0 }
+        if past.run > 0 { past.run = scaled(past.run, e.time) }
+    }
+    result.ticks = scaled(j.ticks, e.time)
+    if e.no_failures { result.fail_pct = 0 }
+    result.deps = j.deps.filter { id => !e.skipped.contains(id) }
+    result
+}
+
+priv fn listed_with(parts: Vec<str>, last: str) -> str {
+    let n = parts.len()
+    if n < 2 { return std.text.join(parts, "") }
+    "${std.text.join(parts.slice(0, n - 1), ", ")} $last ${parts[n - 1]}"
+}
+
+/// The changes as one question. `f` is the flow without them.
+pub fn question(f: Flow, edits: Vec<Edit>) -> str {
+    let jobs: Vec<str> = []
+    for e in edits {
+        let parts: Vec<str> = []
+        if e.time != 100 { parts.push("takes ${e.time}% of its time") }
+        if e.at_once { parts.push("gets a runner at once") }
+        if e.no_failures { parts.push(if f.tasks[e.task].history.is_empty() { "never fails" } else { "never fails on a runner" }) }
+        if !e.skipped.is_empty() { parts.push("does not need ${listed_with(e.skipped, "or")}") }
+        jobs.push("${f.tasks[e.task].id} ${listed_with(parts, "and")}")
+    }
+    "What if ${std.text.join(jobs, "; ")}?"
+}
+
+/// One result over all tries, before and after a change.
+pub struct Compared { name: str, before: str, after: str }
+
+priv fn passing_time(f: Flow, o: Odds, ticks: u64) -> str { if o.passed == 0 { "-" } else { duration(f, ticks) } }
+
+/// `f` needs only its source, units and costs, so either flow does.
+pub fn compare(f: Flow, before: Odds, after: Odds) -> Vec<Compared> {
+    let rows: Vec<Compared> = [
+        Compared { name: "tries that pass", before: "${pass_rate(before)}%", after: "${pass_rate(after)}%" },
+        Compared { name: "half finish within", before: passing_time(f, before, before.median), after: passing_time(f, after, after.median) },
+        Compared { name: "95% finish within", before: passing_time(f, before, before.p95), after: passing_time(f, after, after.p95) }
+    ]
+    if !only_time(f) { rows.push(Compared { name: "mean cost", before: "${before.mean_cost}", after: "${after.mean_cost}" }) }
+    move rows
+}
+
+pub fn no_effect(rows: Vec<Compared>) -> bool { !rows.any({ row => row.before != row.after }) }
+
+/// The one name that is or contains `part`, in any case.
+priv fn find_name(names: Vec<str>, part: str, what: str) -> str fails { Refusal } {
+    if names.contains(part) { return part.clone() }
+    let wanted = std.text.ascii_lower_str(part)
+    let found = names.filter { name => !part.is_empty() && std.text.ascii_lower_str(name).contains(wanted) }
+    if found.len() == 1 { return found[0].clone() }
+    if names.is_empty() { fail Refusal { message: "No $what matches \"${clean(part)}\". There are none." } }
+    let start = if found.is_empty() { "No $what matches \"${clean(part)}\". Choose one of these:" } else { "More than one $what matches \"${clean(part)}\":" }
+    fail Refusal { message: "$start\n  ${std.text.join(if found.is_empty() { names } else { found }, "\n  ")}" }
+}
+
+/// Refuse a change that cannot do anything, so that an equal result means something.
+pub fn check_edit(f: Flow, e: Edit) fails { Refusal } {
+    let j = f.tasks[e.task]
+    if e.time < TIME_MIN || e.time > TIME_MAX { fail Refusal { message: "The time must be from $TIME_MIN% to $TIME_MAX%." } }
+    if e.at_once && !has_waits(j) { fail Refusal { message: "${j.id} has no recorded waits for a runner." } }
+    if e.no_failures && !has_failures(j) { fail Refusal { message: "${j.id} has no failures on a runner." } }
+    for id in e.skipped { if !j.deps.contains(id) { fail Refusal { message: "${j.id} does not need ${clean(id)}." } } }
+    if is_empty_edit(e) { fail Refusal { message: "Nothing changes. Give at least one change." } }
+}
+
+priv fn after(text: str, start: str) -> Option<str> {
+    if text.starts_with(start) { .Some(text[start.len()..text.len()].clone()) } else { .None }
+}
+
+/// Read the job and its changes from the arguments of `what-if`.
+pub fn parse_edit(f: Flow, job: str, changes: Vec<str>) -> Edit fails { Refusal } {
+    let names: Vec<str> = []
+    for j in f.tasks { names.push(j.id.clone()) }
+    let e = Edit { task: index_of(f, find_name(names, job, "job")?) }
+    for one in changes {
+        if one == "runner=at-once" { e.at_once = true }
+        else if one == "failures=none" { e.no_failures = true }
+        else if after(one, "skip=") is .Some(part) {
+            let id = find_name(f.tasks[e.task].deps, part, "need of ${f.tasks[e.task].id}")?
+            if !e.skipped.contains(id) { e.skipped.push(id) }
+        } else if after(one, "time=") is .Some(percent) {
+            e.time = std.num.parse_u64(percent.replace("%", "")) catch { _ => fail Refusal { message: "\"${clean(one)}\" is not a time. Write a percentage, such as time=50%." } }
+        } else { fail Refusal { message: "\"${clean(one)}\" is not a change. Use time=50%, runner=at-once, failures=none or skip=\"JOB\"." } }
+    }
+    check_edit(f, e)?
+    e
+}
+
+/// What `what-if` prints below the title.
+pub fn what_if_report(t: Trace, e: Edit) -> str needs { std.tasks.Tasks } {
+    let changed = t.flow.clone()
+    changed.tasks[e.task] = changed_job(t.flow.tasks[e.task], e)
+    let before = odds(t.flow, tries(t.flow, t.version))
+    let (all, focus) = survey(changed, t.version)
+    let rows = compare(t.flow, before, odds(changed, all))
+    let left: u64 = 0
+    let middle: u64 = 3
+    for row in rows {
+        left = std.num.max(left, row.name.len())
+        middle = std.num.max(middle, row.before.len())
+    }
+    let result = "${question(t.flow, [e.clone()])}\n\n${fit("", left)}   ${fit("now", middle)}   changed\n"
+    for row in rows { result.push("${fit(row.name, left)}   ${fit(row.before, middle)}   ${row.after}\n") }
+    if no_effect(rows) { result.push("\nThis change does not alter these results.\n") }
+    if t.version == 1 { result.push("\nThis old trace has correlated failures, so these rates can mislead.\n") }
+    result.push("\nAfter this change:\n")
+    for one in fix_lines(changed, focus) { result.push("  $one\n") }
+    result.push("\nEvery try keeps its random draws, so the difference comes from the change.\nThe rates are still estimates.\n")
+    move result
+}

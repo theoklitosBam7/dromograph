@@ -6,6 +6,7 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 - [Viewing runs](#viewing-runs)
 - [Tries and pool sizes](#tries-and-pool-sizes)
 - [What to fix first](#what-to-fix-first)
+- [Change one job](#change-one-job)
 - [GitHub Actions import](#github-actions-import)
 - [Flow files](#flow-files)
 - [Trace output policy](#trace-output-policy)
@@ -22,6 +23,7 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 | `run FLOW [TRACE]` | Prints the events. With a second path, also saves a trace to that new file |
 | `explain RUN` | Prints [what to fix first](#what-to-fix-first), then the attempts that decided the finish time, and why each one started when it did |
 | `tries RUN` | Simulates 1,000 tries for each pool size, and prints pass rates and finish times |
+| `what-if RUN JOB CHANGE...` | [Changes one job](#change-one-job), and compares all 1,000 tries before and after |
 | `tui RUN...` | Opens one or more runs in the terminal viewer |
 | `gui RUN...` | Opens one or more runs in the macOS window |
 | `replay TRACE` | Checks a trace and prints its events |
@@ -54,7 +56,7 @@ Below that, the viewers draw one lane per task on the simulated clock:
 - Red marks a failure, amber a timeout and blue a cancellation. The terminal also ends these attempts with `✗`, `!` and `/`, so it stays readable with `NO_COLOR`.
 - Attempts that start after the playhead are dimmed.
 
-Changing the workers, units or try simulates the workflow again as a what-if, on the same time scale as the opened run. The opened run never changes, and a new what-if replaces the last one. What-ifs are not saved. To keep one, copy its numbers into the flow file.
+Changing the workers, units, try or [one job](#change-one-job) simulates the workflow again as a what-if, on the same time scale as the opened run. The opened run never changes. Further changes add to the same what-if, and undo removes all of them. When a what-if changes the workers, units or a job, the window compares the results of all 1,000 tries before and after. What-ifs are not saved.
 
 | Action | Terminal | Window |
 | --- | --- | --- |
@@ -65,6 +67,8 @@ Changing the workers, units or try simulates the workflow again as a what-if, on
 | Workers up or down | `w` `W` | + and − |
 | Units up or down | `c` `C` | + and − |
 | Next or previous try | `s` `S` | + and − |
+| Choose a job to change | | Click its name beside the chart |
+| Change the time, runner, failures or needs of that job | Use `what-if` | The controls below "Change a job" |
 | Next failing try | `n` | Show the next failing try |
 | All tries and pool sizes | `f`, then click a try or a size | Always shown; click a try or a size |
 | Undo the what-if | `0` | Undo changes |
@@ -103,7 +107,41 @@ If every try passes, `Fix first` names the slowest job. If none pass, there is n
 
 `explain` ends with a table of the jobs that fail a try or decide a finish time. Several jobs can fail in the same try, so the `fails` column can add up to more than 100%. The times add up to the average finish time, apart from rounding. In the window, and in a terminal with at least 28 rows, a line below the chart gives the same counts for the job at the cursor.
 
-The table shows where time and failures are, not what a change saves. When you make the slowest job faster, another job can take its place. Test the change in the flow file before you make it.
+The table shows where time and failures are, not what a change saves. When you make the slowest job faster, another job can take its place. [Change that job](#change-one-job) in the simulation first.
+
+## Change one job
+
+`what-if` changes one job and compares all 1,000 tries before and after:
+
+```sh
+dromograph what-if example build runner=at-once
+```
+
+```text
+What if build gets a runner at once?
+
+                     now           changed
+tries that pass      42.5%         65.1%
+half finish within   6 min 13 s    6 min 10 s
+95% finish within    10 min 15 s   6 min 15 s
+```
+
+Below that, it prints [what to fix first](#what-to-fix-first) after the change. A part of the job name is enough if only one job matches, in upper or lower case. You can give several changes for the job:
+
+| Change | Example in real life | What the simulation does |
+| --- | --- | --- |
+| `time=50%` | Add a cache, split the tests or use a faster machine | Scales the run time of every attempt, from 10% to 200%. Waits stay the same |
+| `runner=at-once` | Use another type of runner | Removes the waits. An attempt that got no runner repeats a passing one |
+| `failures=none` | Repair a flaky test | An attempt that failed on a runner repeats a passing one. Without recorded attempts, `fail_pct` becomes 0 |
+| `skip="JOB"` | Remove a line from `needs` | The job no longer waits for that job, and still runs if that job fails. Use it again to skip another need |
+
+If the job never passed, the replaced attempts pass with its `ticks` as their run time. A change that cannot do anything is refused, such as `runner=at-once` for a job without recorded waits.
+
+The window has the same changes below "Change a job". It starts with the job from `Fix first`, or from `Then` if most failing tries end at the `cancel` time or run out of budget. Click a name beside the chart to choose another job. Changes to several jobs add up. The runner and failure controls appear only if the job has such attempts. If a job has more needs than fit, the window shows the first ones, and `what-if` accepts all of them.
+
+Test a change this way instead of editing `history`. Each try selects a recorded attempt by its position, so a shorter `history` gives the tries different attempts, and an empty one also removes the failures and waits. `what-if` replaces attempts in place, so the difference comes from your change.
+
+The result is an estimate from past runs. It assumes that a faster job is faster by the same share in every attempt, and it does not show the cost of a change. For example, a job that no longer needs the tests also uses runner time when the tests fail.
 
 ## GitHub Actions import
 
@@ -160,7 +198,7 @@ Keep these limits in mind:
 - **Retries start at 0.** A simulated retry starts at once, but on GitHub someone must restart the job after the run ends.
 - **Rates can be too low.** Failures that nobody reran, and waits that someone cancelled, are left out.
 
-A job holds its worker while it waits for a runner. To try a faster job, set its `history` to `[]` and change its `ticks`.
+A job holds its worker while it waits for a runner. To test a faster job or another runner, [change the job](#change-one-job) and leave its `history` as it is.
 
 ### Import by hand
 
@@ -243,9 +281,10 @@ Use a directory you trust. This does not protect against hostile changes to the 
 | `simulate` | A workflow | The complete trace |
 | `explain` | A workflow | The attempts that decided the finish time, with reasons |
 | `forecast` | A workflow | Pass counts out of 1,000 and finish times for each pool size, the best size, the seeds of the first 20 tries that fail now, and [what to fix first](#what-to-fix-first) with the counts for each job |
+| `what_if` | `flow`, `job` and at least one of `time`, `at_once`, `no_failures` and `skip` | The results of 1,000 tries before and after [the change](#change-one-job), and what to fix first after it |
 | `replay` | A trace | Whether the trace replays |
 
-The arguments object is the content of a [flow file](#flow-files) or a trace. Results contain `structuredContent` and the same data as JSON text.
+The arguments object is the content of a [flow file](#flow-files) or a trace, except for `what_if`. There, `flow` holds the flow file, and `job` and the list `skip` need complete names. `time` is a number from 10 to 200, and `at_once` and `no_failures` are true or false. Results contain `structuredContent` and the same data as JSON text.
 
 The limits are 131,072 bytes per input line and 32 tasks. `simulate`, `explain` and `replay` accept up to 256 events, and `simulate` returns up to 48,000 bytes of trace.
 

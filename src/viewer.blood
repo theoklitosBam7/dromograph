@@ -2,17 +2,20 @@ namespace dromograph
 
 /// One run ready to view: the verified trace and everything derived from it.
 /// `base` is set on a what-if and names the run it started from. `file` is the name of
-/// the opened file.
-pub struct Reading { file: str, trace: Trace, study: Study, tries: Vec<Try>, focus: Focus, base: Option<u64> }
+/// the opened file. `edits` are the changes to its jobs, at most one for each job.
+pub struct Reading { file: str, trace: Trace, study: Study, tries: Vec<Try>, focus: Focus, base: Option<u64>, edits: Vec<Edit> }
 
 /// `readings` holds the opened runs and at most one what-if, which is always last.
 /// Opened runs never change. `tour` is the step of the tour on screen, or 0 without one.
+/// `job` is the job the user chose to change.
 pub struct Viewer {
     readings: Vec<Reading>
     selected: u64 = 0
     cursor: u64 = 0
     atlas: Option<Atlas> = .None
     atlas_run: u64 = 0
+    atlas_edits: Vec<Edit> = []
+    job: Option<u64> = .None
     show_tries: bool = false
     playing: bool = false
     beat: u64 = 0
@@ -25,19 +28,20 @@ pub enum Nav {
     Back, Next, First, Last, Switch, Play, Beat { of: u64 }, Seek { tick: u64 },
     MoreWorkers, FewerWorkers, MoreUnits, FewerUnits,
     NextSeed, PreviousSeed, NextFailure, Seed { seed: u64 }, Pool { workers: u64, capacity: u64 },
+    Job { task: u64 }, LessTime, MoreTime, Runner, Failures, Need { of: u64 },
     Reset, Tries, Tour, TourNext, TourBack, TourEnd
 }
 
-priv fn read(file: str, move t: Trace, base: Option<u64>) -> Reading needs { std.tasks.Tasks } {
+priv fn read(file: str, move t: Trace, base: Option<u64>, move edits: Vec<Edit>) -> Reading needs { std.tasks.Tasks } {
     let found = study(t)
     let (all, focus) = survey(t.flow, t.version)
-    Reading { file: file.clone(), trace: move t, study: move found, tries: move all, focus: move focus, base }
+    Reading { file: file.clone(), trace: move t, study: move found, tries: move all, focus: move focus, base, edits: move edits }
 }
 
 /// `files` names the file of each run.
 pub fn Viewer.open(move runs: Vec<Trace>, files: Vec<str>) -> Viewer needs { std.tasks.Tasks } {
     let readings: Vec<Reading> = []
-    for t in move runs { readings.push(read(files[readings.len()], move t, .None)) }
+    for t in move runs { readings.push(read(files[readings.len()], move t, .None, [])) }
     let s = Viewer { readings: move readings }
     s.cursor = last_event(s)
     move s
@@ -63,31 +67,68 @@ priv fn drop_what_if(mut s: Viewer) {
 }
 
 // Show the flow as a what-if beside its opened run, at the same point in time.
-priv fn try_flow(mut s: Viewer, move f: Flow) needs { std.tasks.Tasks } {
+priv fn try_flow(mut s: Viewer, move f: Flow, move edits: Vec<Edit>) needs { std.tasks.Tasks } {
     let base = base_run(s)
     let at_end = s.cursor == last_event(s)
     let tick = s.readings[s.selected].trace.events[s.cursor].tick
     drop_what_if(mut s)
-    if std.json.encode(f) == std.json.encode(s.readings[base].trace.flow) {
+    // A small change can round to the same flow, but its control must still show it.
+    if edits.is_empty() && std.json.encode(f) == std.json.encode(s.readings[base].trace.flow) {
         s.selected = base
     } else {
         // Keep the draw of the opened run, so that only the change can alter the result.
         let version = s.readings[base].trace.version
         let events = simulate(f, version)
         let file = s.readings[base].file.clone()
-        s.readings.push(read(file, Trace { version, flow: move f, events: move events }, .Some(base)))
+        s.readings.push(read(file, Trace { version, flow: move f, events: move events }, .Some(base), move edits))
         s.selected = s.readings.len() - 1
     }
     if at_end { s.cursor = last_event(s) } else { seek(mut s, tick) }
 }
 
-/// Sweep pool sizes once for each opened run. A what-if changes only limits the
-/// sweep already covers, so it shares the map of its base run.
+/// The job to change: the one the user chose, or else the one to fix first.
+pub fn chosen_job(s: Viewer) -> u64 { s.job ?? fix_target(s.readings[base_run(s)].focus) }
+
+/// The change to a job so far.
+pub fn edit_of(s: Viewer, task: u64) -> Edit {
+    for e in s.readings[s.selected].edits { if e.task == task { return e.clone() } }
+    Edit { task }
+}
+
+// Always start from the opened job, so that repeated steps do not add up their rounding.
+priv fn edit_job(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
+    let task = chosen_job(s)
+    let j = s.readings[base_run(s)].trace.flow.tasks[task].clone()
+    let e = edit_of(s, task)
+    match msg {
+        .LessTime => e.time = std.num.max(e.time - 10, TIME_MIN)
+        .MoreTime => e.time = std.num.min(e.time + 10, TIME_MAX)
+        .Runner => { if !has_waits(j) { return }; e.at_once = !e.at_once }
+        .Failures => { if !has_failures(j) { return }; e.no_failures = !e.no_failures }
+        .Need { of } => {
+            let id = j.deps[of].clone()
+            if e.skipped.contains(id) { e.skipped = e.skipped.filter { one => one != id } } else { e.skipped.push(id) }
+        }
+        _ => return
+    }
+    let edits = s.readings[s.selected].edits.filter { one => one.task != task }
+    let f = s.readings[s.selected].trace.flow.clone()
+    f.tasks[task] = changed_job(j, e)
+    if !is_empty_edit(e) { edits.push(move e) }
+    try_flow(mut s, move f, move edits)
+}
+
+/// Sweep pool sizes once for each opened run and set of changed jobs. Workers, units
+/// and the try stay within the sweep, so changing only those keeps the map.
 pub fn ensure_atlas(mut s: Viewer) needs { std.tasks.Tasks } {
     let base = base_run(s)
-    if s.atlas.is_some() && s.atlas_run == base { return }
-    s.atlas = .Some(atlas(s.readings[base].trace.flow, s.readings[base].trace.version))
+    let edits = s.readings[s.selected].edits.clone()
+    if s.atlas.is_some() && s.atlas_run == base && s.atlas_edits == edits { return }
+    let f = s.readings[base].trace.flow.clone()
+    f.tasks = s.readings[s.selected].trace.flow.tasks.clone()
+    s.atlas = .Some(atlas(f, s.readings[base].trace.version))
     s.atlas_run = base
+    s.atlas_edits = move edits
 }
 
 // The neighbouring capacity on the sweep's axis, so one step always matters.
@@ -118,7 +159,8 @@ priv fn responds(s: Viewer, msg: Nav) -> bool {
     match msg {
         .TourNext | .TourBack | .TourEnd => s.tour > 0
         .Seed { .. } | .NextFailure => s.tour == 0 || s.tour == 4
-        .MoreWorkers | .FewerWorkers | .MoreUnits | .FewerUnits | .NextSeed | .PreviousSeed | .Pool { .. } => s.tour == 0 || s.tour == 5
+        .MoreWorkers | .FewerWorkers | .MoreUnits | .FewerUnits | .NextSeed | .PreviousSeed | .Pool { .. }
+            | .LessTime | .MoreTime | .Runner | .Failures | .Need { .. } => s.tour == 0 || s.tour == 5
         _ => s.tour == 0
     }
 }
@@ -127,6 +169,7 @@ pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
     if !responds(s, msg) { return }
     let last = last_event(s)
     let f = s.readings[s.selected].trace.flow.clone()
+    let edits = s.readings[s.selected].edits.clone()
     match msg {
         .Back => { if s.cursor > 0 { s.cursor -= 1 } }
         .Next => { if s.cursor < last { s.cursor += 1 } }
@@ -134,7 +177,9 @@ pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
         .Last => s.cursor = last
         .Seek { tick } => seek(mut s, tick)
         .Switch => {
+            let before = base_run(s)
             s.selected = (s.selected + 1) % s.readings.len()
+            if base_run(s) != before { s.job = .None }
             s.cursor = last_event(s)
         }
         .Play => {
@@ -159,20 +204,22 @@ pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
         .TourNext => s.tour = if s.tour == TOUR_STEPS { 0 } else { s.tour + 1 }
         .TourBack => { if s.tour > 1 { s.tour -= 1 } }
         .TourEnd => s.tour = 0
-        .Reset => try_flow(mut s, s.readings[base_run(s)].trace.flow.clone())
-        .MoreWorkers => { if f.workers < f.tasks.len() { f.workers += 1; try_flow(mut s, move f) } }
-        .FewerWorkers => { if f.workers > 1 { f.workers -= 1; try_flow(mut s, move f) } }
+        .Reset => try_flow(mut s, s.readings[base_run(s)].trace.flow.clone(), [])
+        .Job { task } => { s.job = .Some(task); return }
+        .LessTime | .MoreTime | .Runner | .Failures | .Need { .. } => edit_job(mut s, msg)
+        .MoreWorkers => { if f.workers < f.tasks.len() { f.workers += 1; try_flow(mut s, move f, move edits) } }
+        .FewerWorkers => { if f.workers > 1 { f.workers -= 1; try_flow(mut s, move f, move edits) } }
         .MoreUnits | .FewerUnits => {
             ensure_atlas(mut s)
             f.capacity = next_capacity(s, f.capacity, msg is .MoreUnits)
-            try_flow(mut s, move f)
+            try_flow(mut s, move f, move edits)
         }
-        .NextSeed => { f.seed = (f.seed % TRIES + 1) % TRIES; try_flow(mut s, move f) }
-        .PreviousSeed => { f.seed = (f.seed % TRIES + TRIES - 1) % TRIES; try_flow(mut s, move f) }
-        .Seed { seed } => { f.seed = seed; try_flow(mut s, move f) }
-        .Pool { workers, capacity } => { f.workers = workers; f.capacity = capacity; try_flow(mut s, move f) }
+        .NextSeed => { f.seed = (f.seed % TRIES + 1) % TRIES; try_flow(mut s, move f, move edits) }
+        .PreviousSeed => { f.seed = (f.seed % TRIES + TRIES - 1) % TRIES; try_flow(mut s, move f, move edits) }
+        .Seed { seed } => { f.seed = seed; try_flow(mut s, move f, move edits) }
+        .Pool { workers, capacity } => { f.workers = workers; f.capacity = capacity; try_flow(mut s, move f, move edits) }
         .NextFailure => {
-            if next_failure(s) is .Some(seed) { f.seed = seed; try_flow(mut s, move f) }
+            if next_failure(s) is .Some(seed) { f.seed = seed; try_flow(mut s, move f, move edits) }
         }
     }
     s.playing = false
@@ -376,8 +423,26 @@ pub fn changes(s: Viewer) -> str {
     if was.capacity != now.capacity { parts.push("units ${was.capacity} to ${now.capacity}") }
     if was.seed != now.seed { parts.push("try ${was.seed} to ${now.seed}") }
     if old.study.finish != r.study.finish { parts.push("finish ${at_time(was, old.study.finish)} to ${at_time(now, r.study.finish)}") }
-    if old.study.spent != r.study.spent { parts.push("cost ${old.study.spent} to ${r.study.spent}") }
+    if old.study.spent != r.study.spent && !only_time(now) { parts.push("cost ${old.study.spent} to ${r.study.spent}") }
+    if parts.is_empty() { return "This try ends at the same time as before" }
     std.text.join(parts, "   ")
+}
+
+/// The changes to jobs as one question, or an empty string without any.
+pub fn what_if(s: Viewer) -> str {
+    let r = s.readings[s.selected]
+    if r.edits.is_empty() { return "" }
+    shorten(question(s.readings[base_run(s)].trace.flow, r.edits), 120)
+}
+
+/// The results over all tries before and after a what-if. Another try changes none of them.
+pub fn comparison(s: Viewer) -> Vec<Compared> {
+    let r = s.readings[s.selected]
+    let old = s.readings[base_run(s)]
+    let was = old.trace.flow
+    let now = r.trace.flow
+    if r.edits.is_empty() && was.workers == now.workers && was.capacity == now.capacity { return [] }
+    compare(now, odds(was, old.tries), odds(now, r.tries))
 }
 
 /// How often the flow passes with the current pool.
@@ -432,6 +497,23 @@ pub fn hint(s: Viewer, msg: Nav) -> str {
             let one = r.tries[seed]
             if one.passed { "Try $seed passes in ${duration(f, one.finish)}" } else { "Try $seed fails" }
         }
+        .Job { task } => "Change ${shorten(f.tasks[task].id, 24)} on the right"
+        .LessTime | .MoreTime => {
+            let now = edit_of(s, chosen_job(s)).time
+            let to = if msg is .MoreTime { now + 10 } else { now - 10 }
+            if to < TIME_MIN { "$TIME_MIN% is the least time" } else if to > TIME_MAX { "$TIME_MAX% is the most time" } else { "Change to $to% of its time" }
+        }
+        .Runner => if edit_of(s, chosen_job(s)).at_once { "Go back to the recorded waits" } else { "Give it a runner at once, every time" }
+        .Failures => {
+            let e = edit_of(s, chosen_job(s))
+            if e.no_failures { return "Let it fail again, as before" }
+            if s.readings[base_run(s)].trace.flow.tasks[e.task].history.is_empty() { "Let it never fail" } else { "Let it never fail on a runner" }
+        }
+        .Need { of } => {
+            let e = edit_of(s, chosen_job(s))
+            let id = s.readings[base_run(s)].trace.flow.tasks[e.task].deps[of]
+            if e.skipped.contains(id) { "Wait for ${shorten(id, 28)} again" } else { "Do not wait for ${shorten(id, 28)}" }
+        }
         .Pool { workers, capacity } => {
             let .Some(a) = s.atlas else { return "" }
             let .Some(o) = odds_at(a, workers, capacity) else { return "" }
@@ -482,6 +564,7 @@ pub fn tour_text(s: Viewer) -> Vec<str> {
             let lines: Vec<str> = [
                 "What if you change it?",
                 "Press + or − to change the workers${if only_time(f) { "" } else { " or units" }}, or click a pool size.",
+                "You can also change one job: its time, its runner or what it needs.",
                 "The file you opened stays the same."
             ]
             if r.base.is_some() { lines.push(changes(s)) }

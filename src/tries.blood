@@ -102,10 +102,28 @@ priv fn percent(n: u64, of: u64) -> str {
 
 priv fn portion(n: u64, of: u64) -> str { if n == of { "all" } else { "${percent(n, of)} of" } }
 
-priv fn failure_line(f: Flow, all: Focus, room: u64) -> str {
-    let failing = TRIES - all.passed
+priv fn most_failed(all: Focus) -> u64 {
     let top: u64 = 0
     for i in 0..all.tasks.len() { if all.tasks[i].failed > all.tasks[top].failed { top = i } }
+    top
+}
+
+priv fn longest_held(all: Focus) -> u64 {
+    let top: u64 = 0
+    for i in 0..all.tasks.len() { if all.tasks[i].held > all.tasks[top].held { top = i } }
+    top
+}
+
+/// The job that `fix_lines` names first.
+pub fn fix_target(all: Focus) -> u64 {
+    let top = most_failed(all)
+    let failed = all.tasks[top].failed
+    if failed > 0 && failed >= all.over_budget && failed >= all.cancelled { top } else { longest_held(all) }
+}
+
+priv fn failure_line(f: Flow, all: Focus, room: u64) -> str {
+    let failing = TRIES - all.passed
+    let top = most_failed(all)
     let one = all.tasks[top]
     if all.over_budget > one.failed && all.over_budget >= all.cancelled { return "the budget runs out in ${portion(all.over_budget, failing)} failing tries" }
     if all.cancelled > one.failed { return "${portion(all.cancelled, failing)} failing tries reach the cancel time ${at_time(f, f.cancel)}" }
@@ -116,8 +134,7 @@ priv fn failure_line(f: Flow, all: Focus, room: u64) -> str {
 }
 
 priv fn time_line(f: Flow, all: Focus, room: u64) -> str {
-    let top: u64 = 0
-    for i in 0..all.tasks.len() { if all.tasks[i].held > all.tasks[top].held { top = i } }
+    let top = longest_held(all)
     let one = all.tasks[top]
     let waits = if one.waited * 2 > one.held { " (mostly no runner)" } else { "" }
     let rest = " takes ${duration(f, one.held / all.passed)} of the average ${duration(f, all.time / all.passed)}$waits"

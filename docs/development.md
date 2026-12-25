@@ -15,6 +15,7 @@ The source is in `src/`, with the Blood tests beside it. The smoke tests are in 
 | `publish.blood` | Safe trace writes |
 | `insight.blood` | Attempts, waits and the chain that decided the finish time |
 | `tries.blood` | The sweep over tries and pool sizes, and what to fix first |
+| `change.blood` | Changes to one job, and the comparison before and after |
 | `viewer.blood` | State, what-ifs, playback, wording and colors for both viewers |
 | `terminal.blood`, `desktop.blood` | Layout and input for each viewer |
 | `actions.blood` | The GitHub Actions import |
@@ -52,11 +53,13 @@ Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keep
 | 400 sampled histories with recorded attempts | The same rules when attempts wait for a runner, fail, or get no runner |
 | 800 sampled histories, half with recorded attempts | The deciding chain covers every tick from zero to the finish |
 | Summary of what to fix first | Exact failures, times and lines for one workflow with the version 1 draw, each reason in the text, and for 12 sampled workflows that every try and every tick is counted. The smoke tests count the failures of two workflows separately |
+| Changes to one job | Every replaced attempt worked out by hand, and a workflow in which only the tries without a runner change. The smoke tests calculate the pass count, median and p95 of two changed workflows separately, for `what-if` and the MCP tool, and check the refusals |
 | Timelines worked out by hand | Every event for a recorded pass, failure, missing runner, timeout and cancelled wait |
 | Exact probabilities | Pass rates within 4.5 points for three independent tasks and for one task with a retry |
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |
 | Threaded and inline sweeps | Identical results for one workflow |
 | Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout, also with waits for a runner and for an import with its repository name |
+| Headless job change tests | Changes to two jobs in one what-if, the pool sizes after a change, steps back to the opened job, a click on a name in the chart, and a right column that fits with every control and 30 needs |
 | Headless tooltip tests | A tooltip below its button that moves nothing, text that follows the state, and none on a control that the tour blocks |
 | Headless tour tests | The Tour button, arrows and `Esc`, one highlighted and one dimmed control, a layout that does not move, and all five cards inside a 1240×800 window with a full chart |
 | Time formats | Clock times and durations for an import, ticks for other workflows, and refusal of a `source` with control characters |

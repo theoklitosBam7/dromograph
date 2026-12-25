@@ -1,0 +1,47 @@
+namespace dromograph
+
+priv fn attempts(j: Job, e: Edit) -> str {
+    let parts: Vec<str> = []
+    for one in changed_job(j, e).history { parts.push("${one.wait}+${one.run}${if one.passed { "" } else { "!" }}") }
+    std.text.join(parts, " ")
+}
+
+test "a job change replaces attempts in place" {
+    let j = Job { retries: 2, history: [
+        Recorded { wait: 3, run: 10, passed: true }, Recorded { wait: 901, run: 0, passed: false },
+        Recorded { wait: 2, run: 5, passed: false }, Recorded { wait: 8, run: 21, passed: true }
+    ], ..job("mac", 7) }
+    assert attempts(j, Edit { task: 0 }) == "3+10 901+0! 2+5! 8+21"
+    assert attempts(j, Edit { task: 0, time: 50 }) == "3+5 901+0! 2+2! 8+10"
+    assert attempts(j, Edit { task: 0, at_once: true }) == "0+10 0+10 0+5! 0+21"
+    assert attempts(j, Edit { task: 0, no_failures: true }) == "3+10 901+0! 3+10 8+21"
+    // Replaced attempts repeat the passes in turn, and take the new time too.
+    assert attempts(j, Edit { task: 0, time: 200, at_once: true, no_failures: true }) == "0+20 0+20 0+42 0+42"
+}
+
+test "a job without a recorded pass or without a history can change" {
+    let lost = Job { history: [Recorded { wait: 901, run: 0, passed: false }], ..job("mac", 7) }
+    let past = changed_job(lost, Edit { task: 0, at_once: true }).history[0]
+    assert past.wait == 0 && past.run == 7 && past.passed
+    let plain = Job { deps: ["a", "b"], fail_pct: 30, ..job("c", 3) }
+    let now = changed_job(plain, Edit { task: 0, time: 10, no_failures: true, skipped: ["a"] })
+    // The shortest attempt is one tick.
+    assert now.ticks == 1 && now.fail_pct == 0 && now.deps == ["b"]
+}
+
+test "a job change alters only the tries that it affects" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = Flow { seed: 0, workers: 2, capacity: 2, budget: 99, cancel: 0, tasks: [
+            Job { history: [Recorded { wait: 0, run: 4, passed: true }, Recorded { wait: 0, run: 9, passed: true }, Recorded { wait: 50, run: 0, passed: false }], ..job("mac", 1) },
+            Job { history: [Recorded { wait: 1, run: 6, passed: true }, Recorded { wait: 2, run: 3, passed: true }], ..job("test", 1) }
+        ] }
+        let before = tries(f, VERSION)
+        f.tasks[0] = changed_job(f.tasks[0], Edit { task: 0, at_once: true })
+        let after = tries(f, VERSION)
+        let lost: u64 = 0
+        for i in 0..TRIES {
+            if before[i].passed { assert after[i].passed && after[i].finish == before[i].finish } else { lost += 1; assert after[i].passed }
+        }
+        assert lost > 250 && lost < 420
+    }
+}

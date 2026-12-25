@@ -194,13 +194,19 @@ r = rpc([init, ready, request(2,"tools/list"), call(3,"simulate",flow),
          call(11,"forecast",flow), call(12,"replay",json.loads(Path("tests/v1-trace.json").read_bytes())),
          call(13,"replay",json.loads(Path("tests/v2-trace.json").read_bytes())), call(14,"forecast",history),
          call(15,"replay",dict(trace,version=2,flow=history)),
-         call(16,"validate",dict(flow,tasks=[dict(flow["tasks"][0],history=[dict(past[0],extra=1)])])), "{"])
+         call(16,"validate",dict(flow,tasks=[dict(flow["tasks"][0],history=[dict(past[0],extra=1)])])),
+         call(17,"what_if",dict(flow=history,job="test",time=50,at_once=True)),
+         call(18,"what_if",dict(flow=history,job="test",time=50)),
+         call(19,"what_if",dict(flow=history,job="tes",time=50)), call(20,"what_if",dict(flow=history,job="test")),
+         call(21,"what_if",dict(flow=history,job="test",time=5)), call(22,"what_if",dict(flow=history,job="test",skip=["lint"])),
+         call(23,"what_if",dict(flow=history,job="lint",at_once=True)), call(24,"what_if",dict(flow=history,job="test",time=50,path="x")),
+         call(25,"what_if",dict(flow=dict(flow,workers=0),job="test",time=50)), "{"])
 assert r[1]["result"]["protocolVersion"] == "2025-11-25"
-assert {t["name"] for t in r[2]["result"]["tools"]} == {"validate","simulate","explain","forecast","replay"}
+assert {t["name"] for t in r[2]["result"]["tools"]} == {"validate","simulate","explain","forecast","what_if","replay"}
 assert r[3]["result"]["structuredContent"] == trace
 for i in (4,5,12,13):
     assert r[i]["result"]["structuredContent"]["valid"]
-for i in (6,7,8,9,15,16):
+for i in (6,7,8,9,15,16,*range(19,26)):
     assert r[i]["result"]["isError"]
 why = r[10]["result"]["structuredContent"]
 assert [(s["task"], s["attempt"], s["start"], s["end"]) for s in why["steps"]] == [
@@ -234,6 +240,30 @@ repeated = r[14]["result"]["structuredContent"]
 assert 0 < len(unlucky) and repeated["current"]["passed"] == 1000 - len(unlucky)
 assert repeated["failing_seeds"] == unlucky[:20]
 assert [job["no_runner"] for job in repeated["fix_first"]["jobs"] if job["task"] == "test"] == [len(unlucky)]
+
+def expected(entries):
+    """Pass count, median and p95 of the history flow, with these attempts of the test job.
+
+    It starts at 2 beside lint, which takes 3. Then ship takes 1. A failed attempt has one retry."""
+    finishes = []
+    for s in range(1000):
+        spent = 0
+        for text in ("test#1", "test#2"):
+            wait, run, passed = entries[draw(s, text) % len(entries)]
+            spent += wait + run
+            if passed:
+                finishes.append(2 + max(spent, 3) + 1)
+                break
+    finishes.sort()
+    rank = lambda share: finishes[-(-len(finishes) * share // 100) - 1]
+    return len(finishes), rank(50), rank(95)
+
+for i, entries in [(17, [(0,2,True), (0,1,True), (0,2,True)]), (18, [(0,2,True), (3,1,True), (9,0,False)])]:
+    found = r[i]["result"]["structuredContent"]
+    got = lambda o: (o["passed"], o["median"], o["p95"])
+    assert got(found["before"]) == expected([(0,4,True), (3,2,True), (9,0,False)])
+    assert got(found["after"]) == expected(entries), (i, found["after"], expected(entries))
+    assert found["tries"] == 1000 and found["question"].startswith("What if test takes 50% of its time")
 assert r[None]["error"]["code"] == -32700
 meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28",
         "io.modelcontextprotocol/clientCapabilities":{}}
@@ -266,6 +296,26 @@ with tempfile.TemporaryDirectory() as root:
     # Viewers and reports open a flow file directly, and refuse a tampered trace.
     assert b"retried after test #1 failed" in cli("explain","examples/demo.json").stdout
     assert f"{100 - len(doomed) / 10:.1f}% pass".encode() in cli("tries","examples/demo.json").stdout
+    # One changed job, with part of its name in any case. The file stays the same.
+    waits = Path(root,"waits")
+    waits.write_text(json.dumps(history))
+    kept = waits.read_bytes()
+    asked = cli("what-if",waits,"TES","runner=at-once","time=50%")
+    n, median, p95 = expected([(0,2,True), (0,1,True), (0,2,True)])
+    words = asked.stdout.decode()
+    assert asked.returncode == 0 and "What if test takes 50% of its time and gets a runner at once?" in words
+    row = {line[:20].strip(): line.split()[-2:] for line in words.splitlines()}
+    assert row["95% finish within"] == [str(p95),"ticks"] and row["half finish within"] == [str(median),"ticks"]
+    assert row["tries that pass"] == [f"{100 - len(unlucky) / 10:.1f}%", f"{n / 10:.1f}%"]
+    assert b"does not alter these results" in cli("what-if",waits,"fetch","time=110%").stdout
+    assert b'does not need fetch?' in cli("what-if",waits,"test","skip=FET").stdout and waits.read_bytes() == kept
+    for args, reason in [((), b"at least one change. For example"), (("t",), b"at least one change. For example"),
+                         (("t","time=50%"), b"More than one job"), (("gone\x1b","time=50%"), b'No job matches "gone?"'),
+                         (("test","time=5%"), b"from 10% to 200%"), (("test","time=x"), b"is not a time"),
+                         (("test","faster"), b"is not a change"), (("lint","runner=at-once"), b"no recorded waits"),
+                         (("test","failures=none"), b"no failures on a runner"), (("test","time=100%"), b"Nothing changes"),
+                         (("fetch","skip=test"), b"There are none")]:
+        assert refused(cli("what-if",waits,*args), reason), (args, cli("what-if",waits,*args).stderr)
     for command in ("replay","diagram","explain","tries","tui","gui"):
         assert refused(cli(command,bad), b"does not replay")
 

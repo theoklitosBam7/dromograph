@@ -17,6 +17,9 @@ priv const USAGE: str = """
       tui RUN...          open the terminal viewer
       explain RUN         show what to fix first, and what decided the finish time
       tries RUN           simulate 1000 tries for each pool size and show how often they pass
+      what-if RUN JOB CHANGE...
+                          change one job, and compare all tries before and after. CHANGE is
+                          time=50%, runner=at-once, failures=none or skip="JOB"
       github              list the workflows of the repository you are in
       github NAME [FILE]  read the recent runs of that workflow with gh, and open the
                           window; with FILE, save a flow file there instead.
@@ -135,6 +138,16 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
         let history: Vec<str> = []
         for i in 3..a.len() { history.push(read_file(a[i])?) }
         return actions(read_file(a[1])?, read_file(a[2])?, history)?
+    }
+    if !a.is_empty() && a[0] == "what-if" && a.len() < 4 {
+        return refuse("Give a file, a job and at least one change. For example: dromograph what-if example build time=50%")
+    }
+    if a.len() >= 4 && a[0] == "what-if" {
+        let t = open_run(a[1])?
+        let edit = parse_edit(t.flow, a[2], a.slice(3, a.len()))?
+        print_title(t, file_name(a[1]))?
+        std.sys.Stdio.write_out(what_if_report(t, edit))?
+        return 0
     }
     let viewer = a.len() > 1 && (a[0] == "tui" || a[0] == "gui")
     if a.len() < 2 || (!viewer && a.len() > (if a[0] == "run" { 3 } else { 2 })) { return refuse(USAGE) }
