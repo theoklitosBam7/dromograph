@@ -21,8 +21,13 @@ priv struct Record {
 priv struct Listing { total_count: u64, jobs: Vec<Record> }
 
 /// A job in the workflow file. `parts` is its title split at each `${{ }}` expression.
-/// `calls` marks a job that runs a reusable workflow.
-priv struct Recipe { key: str, title: str, parts: Vec<str>, needs: Vec<str>, calls: bool }
+/// `calls` marks a job that runs a reusable workflow, and `lenient` one that can fail
+/// without failing the run. `only` limits that to some variants of a matrix.
+priv struct Recipe { key: str, title: str, parts: Vec<str>, needs: Vec<str>, calls: bool, lenient: bool, only: Option<Check> }
+
+/// The condition `matrix.AXIS == 'wanted'`. `values` are the listed values of the axis,
+/// and `place` is its position among the axes, which GitHub keeps in job names.
+priv struct Check { axis: str, wanted: str, values: Vec<str>, place: u64 }
 
 /// A job of the run, with times in seconds since 1970.
 priv struct Past { name: str, recipe: u64, conclusion: str, created: i64, started: i64, completed: i64 }
@@ -38,7 +43,9 @@ priv const DROPPED_TO: i64 = 910
 // With fewer attempts than this, one more failure moves the rate by several points.
 priv const FEW: u64 = 30
 
-/// What a recorded attempt says about chance. Only the first three are simulated.
+/// What a recorded attempt says about chance. The first three are simulated. A defect
+/// is simulated only if the job never passed, so that the job always fails. With
+/// `continue-on-error`, temporary failures and defects count as passes.
 @derive(Copy, Eq)
 priv enum Kind { Passed, Dropped, Temporary, Defect, Cancelled, Copied }
 
@@ -120,22 +127,115 @@ priv fn recipe_for(all: Vec<Recipe>, job: Record) -> u64 fails { Refusal } {
     found
 }
 
-priv fn read_needs(doc: yaml.Doc, job: yaml.NodeId) -> Vec<str> {
-    let needs: Vec<str> = []
-    let .Some(raw) = doc.get(job, "needs") else { return needs }
-    let .Some(list) = doc.resolve(raw) else { return needs }
+/// The texts under `key`, which holds one text or a list.
+priv fn read_texts(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> Vec<str> {
+    let texts: Vec<str> = []
+    let .Some(raw) = doc.get(parent, key) else { return texts }
+    let .Some(list) = doc.resolve(raw) else { return texts }
     if doc.kind(list) is .Scalar {
-        if doc.as_str(list) is .Some(one) { needs.push(one) }
-        return needs
+        if doc.as_str(list) is .Some(one) { texts.push(one) }
+        return texts
     }
     let at = doc.first_child(list)
     while at is .Some(item) {
         if doc.resolve(item) is .Some(node) {
-            if doc.as_str(node) is .Some(one) { needs.push(one) }
+            if doc.as_str(node) is .Some(one) { texts.push(one) }
         }
         at = doc.next_child(list, item)
     }
-    move needs
+    move texts
+}
+
+// Any expression counts as true here. `read_check` reads the one form that can say no.
+priv fn continues_on_error(doc: yaml.Doc, job: yaml.NodeId) -> bool {
+    let .Some(raw) = doc.get(job, "continue-on-error") else { return false }
+    let .Some(value) = doc.resolve(raw) else { return false }
+    doc.as_bool(value) ?? true
+}
+
+/// The axis and the text of `${{ matrix.AXIS == 'text' }}`, and nothing for other expressions.
+priv fn split_condition(source: str) -> Option<(str, str)> {
+    let text = source.trim()
+    if !text.starts_with(r"${{") || !text.ends_with("}}") { return .None }
+    let body = text[3..text.len() - 2].trim()
+    let at = body.find("==") ?? return .None
+    let left = body[0..at].trim()
+    let right = body[at + 2..body.len()].trim()
+    if !left.starts_with("matrix.") || left.len() == 7 { return .None }
+    if right.len() < 2 || !right.starts_with("'") || !right.ends_with("'") { return .None }
+    let axis = left[7..left.len()].clone()
+    let wanted = right[1..right.len() - 1].clone()
+    // A quote inside means an escape or a longer expression.
+    if wanted.contains("'") { return .None }
+    .Some((axis, wanted))
+}
+
+priv fn read_check(doc: yaml.Doc, job: yaml.NodeId) -> Option<Check> {
+    let .Some(raw) = doc.get(job, "continue-on-error") else { return .None }
+    let .Some(value) = doc.resolve(raw) else { return .None }
+    let .Some(source) = doc.as_str(value) else { return .None }
+    let .Some(condition) = split_condition(source) else { return .None }
+    let (axis, wanted) = condition
+    let .Some(raw_strategy) = doc.get(job, "strategy") else { return .None }
+    let .Some(strategy) = doc.resolve(raw_strategy) else { return .None }
+    let .Some(raw_matrix) = doc.get(strategy, "matrix") else { return .None }
+    let .Some(matrix) = doc.resolve(raw_matrix) else { return .None }
+    let place: u64 = 0
+    let at = doc.first_child(matrix)
+    while at is .Some(name) {
+        let .Some(list) = doc.next_child(matrix, name) else { break }
+        at = doc.next_child(matrix, list)
+        let key = doc.as_str(name) ?? ""
+        if key == axis { return .Some(Check { values: read_texts(doc, matrix, axis), axis, wanted, place }) }
+        if key != "include" && key != "exclude" { place += 1 }
+    }
+    .None
+}
+
+/// The title with `value` in place of each `${{ matrix.AXIS }}`.
+priv fn fill_title(title: str, axis: str, value: str) -> str {
+    let result = ""
+    let at: u64 = 0
+    loop {
+        let open = title.find_from(r"${{", at) ?? break
+        let close = title.find_from("}}", open) ?? break
+        result.push(title[at..open])
+        let same = title[open + 3..close].trim() == "matrix.$axis"
+        if same { result.push(value) } else { result.push(title[open..close + 2]) }
+        at = close + 2
+    }
+    result.push(title[at..title.len()])
+    move result
+}
+
+/// The value of the axis that a job name shows, if exactly one listed value fits.
+priv fn shown_value(r: Recipe, c: Check, name: str) -> Option<str> {
+    if r.parts.len() == 1 {
+        // GitHub adds the values to a title without expressions: "test (macos-latest, 22)".
+        let before = "${r.title} ("
+        if !name.starts_with(before) || !name.ends_with(")") { return .None }
+        let inside = name[before.len()..name.len() - 1].clone()
+        let shown = inside.split(", ")
+        if c.place >= shown.len() || !c.values.contains(shown[c.place]) { return .None }
+        return .Some(shown[c.place].clone())
+    }
+    let found: Option<str> = .None
+    for value in c.values {
+        let title = fill_title(r.title, c.axis, value)
+        if title == r.title || !fits_parts(split_title(title), name) { continue }
+        if found.is_some() { return .None }
+        found = .Some(value.clone())
+    }
+    move found
+}
+
+/// Whether this variant can fail without failing the run. Unclear cases count as yes.
+priv fn can_fail(r: Recipe, name: str) -> bool {
+    if !r.lenient { return false }
+    let .Some(check) = r.only else { return true }
+    let .Some(value) = shown_value(r, check, name) else { return true }
+    // GitHub ignores case when it compares texts.
+    std.text.eq_ignore_ascii_case(value, check.wanted)
 }
 
 priv fn read_recipes(workflow: str) -> Vec<Recipe> fails { Refusal } {
@@ -159,7 +259,8 @@ priv fn read_recipes(workflow: str) -> Vec<Recipe> fails { Refusal } {
         }
         let parts = split_title(title)
         recipes.push(Recipe { key: move key, title: move title, parts: move parts,
-            needs: read_needs(doc, job), calls: doc.get(job, "uses").is_some() })
+            needs: read_texts(doc, job, "needs"), calls: doc.get(job, "uses").is_some(), lenient: continues_on_error(doc, job),
+            only: read_check(doc, job) })
     }
     for r in recipes {
         for need in r.needs {
@@ -318,7 +419,7 @@ priv fn table_row(name: str, own: Vec<Attempt>) -> str {
 }
 
 priv const TABLE_HEAD: str = """
-    Recorded attempts. The simulation repeats those that passed, were dropped or failed temporarily.
+    Recorded attempts. The simulation repeats passes, drops and temporary failures. If a job never passed, it also repeats defects.
     Dropped: no runner for 15 minutes. Temporary: passed in a rerun. Waits are in seconds, of passes.
                                                 passed   dropped temporary    defect cancelled    copied  mid wait  max wait
 
@@ -357,6 +458,8 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
     let broken: Vec<str> = []
     let slow: Vec<str> = []
     let few: Vec<str> = []
+    let hopeless: Vec<str> = []
+    let forgiven: Vec<str> = []
     let cut: Vec<str> = []
     let table = ""
     let renamed: u64 = 0
@@ -375,10 +478,18 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
         }
         let own = attempts.filter { one => one.name == job.name }
         let usable: Vec<Recorded> = []
-        for one in own { if one.kind is .Passed | .Dropped | .Temporary { usable.push(one.past) } }
+        let passes = count(own, .Passed) + count(own, .Temporary)
+        let lenient = can_fail(recipes[job.recipe], job.name)
+        for one in own {
+            if lenient && one.kind is .Temporary | .Defect {
+                usable.push(Recorded { passed: true, ..one.past })
+                if !forgiven.contains(names[i]) { forgiven.push(names[i].clone()) }
+            } else if one.kind is .Passed | .Dropped | .Temporary || one.kind is .Defect && passes == 0 { usable.push(one.past) }
+        }
         if !history.is_empty() {
             table.push(table_row(names[i], own))
-            if usable.len() < FEW { few.push("${names[i]} (${usable.len()})") }
+            if !usable.is_empty() && !usable.any({ past => past.passed }) { hopeless.push(names[i].clone()) }
+            else if usable.len() < FEW { few.push("${names[i]} (${usable.len()})") }
         }
         if usable.len() > HISTORY_MAX {
             cut.push(names[i].clone())
@@ -406,6 +517,8 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
         if !jobs.any({ job => job.name == one.name }) && !others.contains(name) { others.push(move name) }
     }
     if !others.is_empty() { warnings.push("These recorded jobs are not in the run to simulate, so they are left out: ${listed(others)}") }
+    if !forgiven.is_empty() { warnings.push("These jobs have continue-on-error, so their failures on a runner count as passes. An expression there counts as true, unless it is matrix.NAME == 'value' and the job name shows the value: ${listed(forgiven)}") }
+    if !hopeless.is_empty() { warnings.push("These jobs never passed in the recorded attempts, so they always fail in the simulation: ${listed(hopeless)}") }
     if !few.is_empty() { warnings.push("These jobs have fewer than $FEW recorded attempts to repeat, so their rates are uncertain: ${listed(few)}") }
     if !cut.is_empty() { warnings.push("Only the newest $HISTORY_MAX recorded attempts are used for: ${listed(cut)}") }
 

@@ -254,8 +254,61 @@ with tempfile.TemporaryDirectory() as root:
     first.write_text(json.dumps(dict(total_count=len(jobs), jobs=jobs)))
     alone = cli("actions", "examples/actions.yml", first, recorded)
     assert histories(alone)[windows] == [(5, 240, False), (6, 274, True)]
-    # Lint has no usable attempt, so it keeps its recorded time and passes.
-    assert histories(alone)["Lint"] == [] and b"with their recorded time: Lint\n" in alone.stderr
+    # Lint never passed, so its defects count and it always fails.
+    assert histories(alone)["Lint"] == [(3, 60, False), (4, 56, False)]
+    assert b"so they always fail in the simulation: Lint\n" in alone.stderr
+    assert b"with their recorded time" not in alone.stderr
+    saved.write_bytes(alone.stdout)
+    assert b" 0.0% pass" in cli("fates", saved).stdout
+    # Jobs that may fail: Lint has only defects, and Windows failed once and then passed.
+    def allowed(value):
+        path = Path(root, "allowed.yml")
+        path.write_text("".join(line + (f"    continue-on-error: {value}\n" if line in ("  lint:\n", "  test:\n", "  build:\n") else "")
+                                for line in workflow.splitlines(True)))
+        return cli("actions", path, first, recorded)
+    for value in ("true", "${{ matrix.os == 'windows-latest' }}"):
+        kind = allowed(value)
+        assert histories(kind)["Lint"] == [(3, 60, True), (4, 56, True)]
+        assert histories(kind)[windows] == [(5, 240, True), (6, 274, True)]
+        # No runner came for the build, which is not a failure of the job itself.
+        assert histories(kind)["build"] == [(901, 0, False), (240, 125, True)]
+        assert counts(kind)["Lint"][:5] == "0 0 0 2 0".split()
+        assert b"shows the value: Lint, Test on windows-latest\n" in kind.stderr and b"always fail" not in kind.stderr
+    assert allowed("false").stdout == alone.stdout and allowed("false").stderr == alone.stderr
+    # A condition on the matrix holds for some variants only: (matrix, title, condition, job name, can fail).
+    systems, both = "os: [mac, win]", "node: [20, 22], os: [mac, win]"
+    is_win = "${{ matrix.os == 'win' }}"
+    for matrix, title, condition, name, expected in [
+        (systems, None, is_win, "t (win)", True), (systems, None, is_win, "t (mac)", False),
+        (systems, None, "${{matrix.os=='WIN'}}", "t (win)", True), (systems, "Unit", is_win, "Unit (mac)", False),
+        (both, None, is_win, "t (22, mac)", False), (both, None, is_win, "t (22, win)", True),
+        (both, None, "${{ matrix.node == '22' }}", "t (20, win)", False),
+        # The same value on another axis must not count.
+        ("host: [mac, win], os: [mac, win]", None, is_win, "t (win, mac)", False),
+        ("include: [{os: win, x: 1}], os: [mac, win]", None, is_win, "t (mac)", False),
+        (systems, "On ${{ matrix.os }}", is_win, "On mac", False), (systems, "On ${{matrix.os}}", is_win, "On win", True),
+        ("os: [win, win-arm]", "On ${{ matrix.os }}", is_win, "On win-arm", False),
+        # Unclear cases keep the old rule: no value in the name, an unlisted value, or two that fit.
+        (both, "Node ${{ matrix.node }}", is_win, "Node 22", True), (systems, None, is_win, "t (linux)", True),
+        ("os: [m, mac], x: [ac1, 1]", "${{ matrix.os }}${{ matrix.x }}", is_win, "mac1", True),
+        ("os: '${{ fromJSON(needs.a.outputs.b) }}'", None, is_win, "t (mac)", True),
+        (systems, None, "${{ matrix.os != 'win' }}", "t (win)", True), (systems, None, "${{ matrix.os }}", "t (mac)", True),
+        (systems, None, "${{ matrix.os == 'win' || matrix.os == 'x' }}", "t (mac)", True)]:
+        path, runs = Path(root, "matrix.yml"), Path(root, "matrix.json")
+        path.write_text(f"jobs:\n  t:\n    name: {json.dumps(title or 't')}\n    continue-on-error: {condition}\n"
+                        f"    strategy:\n      matrix: {{{matrix}}}\n")
+        broken = next(j for j in rerun["jobs"] if j["name"] == "Lint")
+        runs.write_text(json.dumps(dict(total_count=1, jobs=[dict(broken, name=name)])))
+        p = cli("actions", path, runs, runs)
+        assert histories(p)[name] == [(3, 60, expected)], (matrix, title, condition, name)
+        assert (b"continue-on-error" in p.stderr) == expected == (b"always fail" not in p.stderr)
+    # One run cannot show that a job always fails, and a cancelled job says nothing.
+    single = cli("actions", "examples/actions.yml", first)
+    assert histories(single)["Lint"] == [] and b"with their recorded time:" in single.stderr
+    stopped = Path(root, "stopped.json")
+    stopped.write_text(json.dumps(dict(total_count=len(jobs), jobs=[dict(j, conclusion="cancelled") if j["name"] == "Lint" else j for j in jobs])))
+    halted = cli("actions", "examples/actions.yml", stopped, stopped)
+    assert histories(halted)["Lint"] == [] and b"with their recorded time: Lint\n" in halted.stderr
     def with_history(**fields):
         path = Path(root, "history.json")
         path.write_text(json.dumps({**rerun, **fields}))

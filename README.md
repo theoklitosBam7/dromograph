@@ -150,11 +150,13 @@ The first job list still supplies the tasks and dependencies, so choose a run in
 | Passed | A pass, with its wait and duration |
 | Dropped: cancelled after 15 minutes without a runner | A failure after that wait |
 | Temporary: failed, then passed in a rerun of the same run | A failure |
-| Defect: failed and never passed in that run | Left out, because it is probably not chance |
+| Defect: failed and never passed in that run | Left out, because it is probably not chance. If the job never passed, its defects count, so it always fails |
 | Cancelled for another reason | Left out |
 | Copied by GitHub into a partial rerun | Left out, because it is a duplicate |
 
-The import prints these counts for each job to stderr, with the middle and longest wait of the passes. It warns about jobs with fewer than 30 attempts to repeat, and uses at most the newest 200. The job list does not say why GitHub cancelled a job, so a drop is recognized by its missing runner and its time, 895 to 910 seconds.
+A job with `continue-on-error` can fail without failing the run, so its temporary failures and defects count as passes, with their real duration. A warning names it. The setting can be an expression of the form `${{ matrix.os == 'windows-latest' }}`. It is checked for each variant, if the workflow file lists the values of `os` and the job name shows one of them. Any other expression counts as true for every variant. A dropped attempt still counts as a failure.
+
+The import prints these counts for each job to stderr, with the middle and longest wait of the passes. It warns about jobs that never passed and jobs with fewer than 30 attempts to repeat, and uses at most the newest 200. The job list does not say why GitHub cancelled a job, so a drop is recognized by its missing runner and its time, 895 to 910 seconds.
 
 Keep these limits in mind:
 
