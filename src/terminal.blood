@@ -26,12 +26,14 @@ priv fn lane(s: Viewer, task: u64, columns: u64) -> Vec<Cell> {
         if one.task != task { continue }
         let from = std.num.min(one.start * columns / scale, columns - 1)
         let to = std.num.max(std.num.min(one.end * columns / scale, columns), from + 1)
+        // Keep one cell for the attempt itself, or for its end if no runner came.
+        let launch = std.num.min(one.launch * columns / scale, to - 1)
         for c in one.ready * columns / scale..from {
             cells[c] = Cell { mark: .Waiting, future: one.ready > now }
         }
         for c in from..to {
             let ended = c + 1 == to && !(one.ending is .Passed)
-            cells[c] = Cell { mark: if ended { .Ended } else { .Running }, ending: one.ending,
+            cells[c] = Cell { mark: if ended { .Ended } else if c < launch { .Waiting } else { .Running }, ending: one.ending,
                 critical: one.critical, future: c * scale / columns > now || one.start > now || ended && one.end > now }
         }
     }
@@ -42,7 +44,7 @@ priv fn glyph(c: Cell) -> str {
     match c.mark {
         .Blank => " "
         .Playhead => "│"
-        .Waiting => "┄"
+        .Waiting => if c.critical { "┅" } else { "┄" }
         .Running => if c.critical { "━" } else { "─" }
         .Ended => match c.ending { .Passed => "━", .Failed => "✗", .TimedOut => "!", .Cancelled => "/" }
     }

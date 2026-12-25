@@ -1,10 +1,16 @@
 namespace dromograph
 
 @derive(Copy)
-priv enum Phase { Waiting, Running, Passed, Failed }
+priv enum Phase { Waiting, Queued, Running, Passed, Failed }
 
+// `due` is the tick at which the phase ends. A queued attempt has a worker and waits
+// for its runner.
 @derive(Copy)
-priv struct Slot { phase: Phase, attempt: u64, due: u64 }
+priv struct Slot { phase: Phase, attempt: u64, due: u64, plan: Plan }
+
+/// What one attempt will do: wait for a runner, run, and fail if its draw is below `pct`.
+@derive(Copy)
+pub struct Plan { wait: u64, run: u64, pct: u64 }
 
 priv struct Work { task: u64, id: str, attempt: u64, seed: u64, version: u64, pct: u64 }
 
@@ -12,7 +18,16 @@ priv struct Work { task: u64, id: str, attempt: u64, seed: u64, version: u64, pc
 /// value, so its failures are correlated. It stays so that saved traces replay.
 pub fn sample(version: u64, seed: u64, task: u64, id: str, attempt: u64) -> u64 {
     if version == 1 { return (seed % 100 + 7 * task + 41 * (attempt - 1)) % 100 }
-    std.hash.xxh64(std.bytes.of_str("$id#$attempt"), seed) % 100
+    draw(seed, id, attempt) % 100
+}
+
+priv fn draw(seed: u64, id: str, attempt: u64) -> u64 { std.hash.xxh64(std.bytes.of_str("$id#$attempt"), seed) }
+
+pub fn plan(j: Job, seed: u64, attempt: u64) -> Plan {
+    if j.history.is_empty() { return Plan { wait: 0, run: j.ticks, pct: j.fail_pct } }
+    let past = j.history[draw(seed, j.id, attempt) % j.history.len()]
+    // The result is recorded, so the failure draw must not change it.
+    Plan { wait: past.wait, run: past.run, pct: if past.passed { 0 } else { 100 } }
 }
 
 priv fn injected(w: Work) -> bool {
@@ -29,17 +44,24 @@ priv fn record(mut r: Run, i: u64, state: str) {
         state: state.clone(), active: r.active, units: r.units, spent: r.spent })
 }
 
+// The runner starts the attempt.
+priv fn launch(mut r: Run, f: Flow, i: u64) {
+    r.slots[i].phase = .Running
+    r.slots[i].due = r.tick + std.num.min(r.slots[i].plan.run, f.tasks[i].timeout)
+    record(mut r, i, "start")
+}
+
 // Only the scheduler commits transitions. Resolve simultaneous completions in file order.
 pub fn simulate(f: Flow, version: u64) -> Vec<Event> needs { std.tasks.Tasks } {
     let r = Run { tick: 0, active: 0, units: 0, spent: 0, slots: [], events: [] }
     let n = f.tasks.len()
     let deps = dependencies(f)
-    for _ in 0..n { r.slots.push(Slot { phase: .Waiting, attempt: 0, due: 0 }) }
+    for _ in 0..n { r.slots.push(Slot { phase: .Waiting, attempt: 0, due: 0, plan: Plan { wait: 0, run: 0, pct: 0 } }) }
     loop {
         if f.cancel > 0 && r.tick >= f.cancel {
             for i in 0..n {
                 let p = r.slots[i].phase
-                if p is .Running {
+                if p is .Running | .Queued {
                     r.active -= 1
                     r.units -= f.tasks[i].units
                 } else if !(p is .Waiting) { continue }
@@ -50,8 +72,10 @@ pub fn simulate(f: Flow, version: u64) -> Vec<Event> needs { std.tasks.Tasks } {
         let batch: Vec<Work> = []
         for i in 0..n {
             let s = r.slots[i]
-            if s.phase is .Running && s.due == r.tick {
-                batch.push(Work { task: i, id: f.tasks[i].id.clone(), attempt: s.attempt, seed: f.seed, version, pct: f.tasks[i].fail_pct })
+            // Without a runner, the attempt ends with its wait.
+            let ends = s.phase is .Running || s.phase is .Queued && s.plan.run == 0
+            if ends && s.due == r.tick {
+                batch.push(Work { task: i, id: f.tasks[i].id.clone(), attempt: s.attempt, seed: f.seed, version, pct: s.plan.pct })
             }
         }
         if !batch.is_empty() {
@@ -62,10 +86,11 @@ pub fn simulate(f: Flow, version: u64) -> Vec<Event> needs { std.tasks.Tasks } {
                 let s = r.slots[i]
                 r.active -= 1
                 r.units -= j.units
-                if j.ticks > j.timeout || failed[k] {
+                let late = s.plan.run > j.timeout
+                if late || failed[k] {
                     s.phase = .Failed
                     if s.attempt <= j.retries { s.phase = .Waiting }
-                    record(mut r, i, if j.ticks > j.timeout { "timeout" } else { "failure" })
+                    record(mut r, i, if late { "timeout" } else { "failure" })
                     if s.phase is .Waiting { record(mut r, i, "retry") }
                 } else {
                     s.phase = .Passed
@@ -73,6 +98,9 @@ pub fn simulate(f: Flow, version: u64) -> Vec<Event> needs { std.tasks.Tasks } {
                 }
                 r.slots[i] = s
             }
+        }
+        for i in 0..n {
+            if r.slots[i].phase is .Queued && r.slots[i].due == r.tick { launch(mut r, f, i) }
         }
         let changed = false
         for i in 0..n {
@@ -96,18 +124,21 @@ pub fn simulate(f: Flow, version: u64) -> Vec<Event> needs { std.tasks.Tasks } {
                 r.active += 1
                 r.units += j.units
                 r.spent += j.cost
-                s.phase = .Running
+                s.phase = .Queued
                 s.attempt += 1
-                s.due = r.tick + if j.ticks < j.timeout { j.ticks } else { j.timeout }
+                s.plan = plan(j, f.seed, s.attempt)
+                s.due = r.tick + s.plan.wait
             }
             r.slots[i] = s
-            if s.phase is .Running { record(mut r, i, "start") }
+            if s.phase is .Queued {
+                if s.plan.wait > 0 { record(mut r, i, "wait") } else { launch(mut r, f, i) }
+            }
         }
         if changed { continue }
         if r.active == 0 { break }
         let next = if f.cancel > 0 { f.cancel } else { std.u64.MAX }
         for s in r.slots {
-            if s.phase is .Running && s.due < next { next = s.due }
+            if s.phase is .Running | .Queued && s.due < next { next = s.due }
         }
         r.tick = next
     }

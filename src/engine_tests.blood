@@ -25,12 +25,26 @@ priv fn varied(seed: u64) -> Flow {
     move f
 }
 
-priv fn sound(seed: u64) -> bool {
+/// The same workflows with recorded attempts: short and long waits, a failure, and
+/// an attempt that no runner ever took.
+priv fn recorded(seed: u64) -> Flow {
+    let f = varied(seed)
+    f.tasks[0].history = [
+        Recorded { wait: 0, run: 2, passed: true }, Recorded { wait: 3, run: 1, passed: true },
+        Recorded { wait: 1, run: 1, passed: false }, Recorded { wait: 4, run: 0, passed: false }
+    ]
+    f.tasks[2].history = [Recorded { wait: 2, run: 3, passed: true }, Recorded { wait: 0, run: 1, passed: true }]
+    move f
+}
+
+priv fn sound(seed: u64) -> bool { follows_rules(varied(seed)) }
+
+priv fn follows_rules(f: Flow) -> bool {
     provide { std.tasks.Tasks.Deterministic } {
-        let f = varied(seed)
         if validate(f) != "" { return false }
         let events = simulate(f, VERSION)
         let live = [false, false, false]
+        let queued = [false, false, false]
         let ended = [false, false, false]
         let attempts: Vec<u64> = [0, 0, 0]
         let passed = [false, false, false]
@@ -43,8 +57,13 @@ priv fn sound(seed: u64) -> bool {
             if e.tick < tick { return false }
             tick = e.tick
             if ended[i] || (f.cancel > 0 && e.tick >= f.cancel && e.state != "cancelled") { return false }
-            if e.state == "start" {
+            if e.state == "start" && queued[i] {
+                // The runner came. The attempt already has its worker and units.
+                if !live[i] { return false }
+                queued[i] = false
+            } else if e.state == "start" || e.state == "wait" {
                 if live[i] { return false }
+                queued[i] = e.state == "wait"
                 for d in f.tasks[i].deps {
                     if !passed[index_of(f, d)] { return false }
                 }
@@ -58,6 +77,8 @@ priv fn sound(seed: u64) -> bool {
                     active -= 1
                     units -= f.tasks[i].units
                     live[i] = false
+                    if queued[i] && e.state != "failure" && e.state != "cancelled" { return false }
+                    queued[i] = false
                 } else if e.state != "cancelled" && e.state != "blocked" && e.state != "budget" { return false }
                 if e.state == "success" { passed[i] = true }
                 ended[i] = !((e.state == "timeout" || e.state == "failure") && e.attempt <= f.tasks[i].retries)
@@ -70,6 +91,71 @@ priv fn sound(seed: u64) -> bool {
 
 test "sample scheduler histories" {
     verify.property(seed: 42, trials: 200) { mut t => sound(t.draw<u64>()) }
+    verify.property(seed: 43, trials: 400) { mut t => follows_rules(recorded(t.draw<u64>())) }
+}
+
+priv fn timeline(f: Flow) -> str {
+    let parts: Vec<str> = []
+    for e in simulate_inline(f) { parts.push("${e.tick} ${f.tasks[e.task].id}${e.attempt} ${e.state} ${e.active}") }
+    std.text.join(parts, ", ")
+}
+
+priv fn simulate_inline(f: Flow) -> Vec<Event> { provide { std.tasks.Tasks.Deterministic } { simulate(f, VERSION) } }
+
+// One entry leaves nothing to chance. The fixed fields say 50 ticks and 100%.
+priv fn only(past: Recorded) -> Flow {
+    Flow { seed: 9, workers: 1, capacity: 1, budget: 9, cancel: 0, tasks: [
+        Job { history: [past], retries: 1, fail_pct: 100, ..job("a", 50) }, job("b", 2)
+    ] }
+}
+
+test "a recorded attempt replaces the duration and the failure rate" {
+    // `a` holds the only worker while it waits for its runner.
+    assert timeline(only(Recorded { wait: 5, run: 7, passed: true })) ==
+        "0 a1 wait 1, 5 a1 start 1, 12 a1 success 0, 12 b1 start 1, 14 b1 success 0"
+    assert timeline(only(Recorded { wait: 0, run: 3, passed: false })) ==
+        "0 a1 start 1, 3 a1 failure 0, 3 a1 retry 0, 3 a2 start 1, 6 a2 failure 0, 6 b1 start 1, 8 b1 success 0"
+    assert timeline(only(Recorded { wait: 9, run: 0, passed: false })) ==
+        "0 a1 wait 1, 9 a1 failure 0, 9 a1 retry 0, 9 a2 wait 1, 18 a2 failure 0, 18 b1 start 1, 20 b1 success 0"
+    let late = only(Recorded { wait: 5, run: 7, passed: true })
+    late.tasks[0].timeout = 4
+    late.tasks[0].retries = 0
+    assert timeline(late) == "0 a1 wait 1, 5 a1 start 1, 9 a1 timeout 0, 9 b1 start 1, 11 b1 success 0"
+    late.cancel = 5
+    assert timeline(late) == "0 a1 wait 1, 5 a1 cancelled 0, 5 b0 cancelled 0"
+}
+
+test "recorded attempts are used about equally often" {
+    let f = Flow { seed: 0, workers: 1, capacity: 1, budget: 9, cancel: 0, tasks: [
+        Job { history: [Recorded { wait: 0, run: 1, passed: true }, Recorded { wait: 0, run: 2, passed: true }, Recorded { wait: 9, run: 0, passed: false }], ..job("a", 1) }
+    ] }
+    let counts: Vec<u64> = [0, 0, 0]
+    provide { std.tasks.Tasks.Deterministic } {
+        for one in fates(f, VERSION) { counts[if !one.passed { 2 } else { one.finish - 1 }] += 1 }
+    }
+    for n in counts { assert n > 288 && n < 379 }
+}
+
+priv fn with_history(past: Recorded, copies: u64) -> str {
+    let f = fixture(0)
+    for _ in 0..copies { f.tasks[0].history.push(past) }
+    validate(f)
+}
+
+test "recorded attempts need sensible times and version 3" {
+    let good = Recorded { wait: 0, run: 1, passed: true }
+    assert with_history(good, 200) == "" && with_history(good, 201) == "too many recorded attempts"
+    for bad in [Recorded { wait: 5, run: 0, passed: true }, Recorded { wait: 0, run: 0, passed: false }, Recorded { wait: 1000001, run: 1, passed: true }] {
+        assert with_history(bad, 1) == "invalid recorded attempt"
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = recorded(14)
+        let events = simulate(f, 2)
+        let t = Trace { version: 2, flow: move f, events: move events }
+        assert !replay_ok(t)
+        t.version = 3
+        assert replay_ok(t)
+    }
 }
 
 // A binary decision tree enumerates all seven-bit fixture inputs.

@@ -1,10 +1,19 @@
 namespace dromograph
 
+/// One recorded attempt of a job. `wait` is the time before a runner started it, and
+/// `run` the time after. `run` is 0 when no runner ever came, so the attempt failed.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Recorded { wait: u64, run: u64, passed: bool }
+
+/// `history` is optional. When it has entries, each simulated attempt repeats one of
+/// them, and `ticks` and `fail_pct` are not used.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Job {
     id: str, deps: Vec<str>, ticks: u64, units: u64, cost: u64,
     timeout: u64, retries: u64, fail_pct: u64
+    @std.Json(omit_empty) history: Vec<Recorded> = []
 }
 
 @derive(std.Json)
@@ -23,6 +32,10 @@ pub struct Event {
 
 /// The longest task name, in characters. Matrix jobs in CI have long names.
 pub const ID_MAX: u64 = 100
+
+/// The most recorded attempts a task can have.
+pub const HISTORY_MAX: u64 = 200
+priv const TICKS_MAX: u64 = 1000000
 
 /// An ASCII name in at most `width` characters. It loses its middle, because
 /// matrix variants often differ only at the end.
@@ -61,7 +74,11 @@ pub fn validate(f: Flow) -> str {
             if c < 32 || c > 126 { return "unsafe id" }
         }
         if j.id.starts_with(" ") || j.id.ends_with(" ") { return "unsafe id" }
-        if j.ticks == 0 || j.ticks > 1000000 || j.timeout == 0 || j.retries > 16 || j.fail_pct > 100 || j.units == 0 || j.units > f.capacity { return "invalid task limits" }
+        if j.ticks == 0 || j.ticks > TICKS_MAX || j.timeout == 0 || j.retries > 16 || j.fail_pct > 100 || j.units == 0 || j.units > f.capacity { return "invalid task limits" }
+        if j.history.len() > HISTORY_MAX { return "too many recorded attempts" }
+        for past in j.history {
+            if past.wait > TICKS_MAX || past.run > TICKS_MAX || past.run == 0 && (past.passed || past.wait == 0) { return "invalid recorded attempt" }
+        }
         let seen: Vec<str> = []
         for d in j.deps {
             if index_of(f, d) == n { return "undefined dependency" }
@@ -84,3 +101,5 @@ pub fn validate(f: Flow) -> str {
     }
     ""
 }
+
+pub fn has_history(f: Flow) -> bool { f.tasks.any({ j => !j.history.is_empty() }) }

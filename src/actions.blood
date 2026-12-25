@@ -6,14 +6,15 @@ namespace dromograph
 /// Why a run cannot be imported.
 pub struct Refusal { message: str }
 
-/// The imported flow, and what the reader should know before trusting it.
-pub struct Import { flow: Flow, warnings: Vec<str> }
+/// The imported flow, and what the reader should know before trusting it. `table`
+/// counts the recorded attempts of each job, and is empty without history files.
+pub struct Import { flow: Flow, warnings: Vec<str>, table: str }
 
 // The fields this needs from `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs`.
 @derive(std.Json)
 priv struct Record {
-    name: str, conclusion: Option<str>, run_attempt: u64, created_at: str,
-    started_at: Option<str>, completed_at: Option<str>
+    id: u64, name: str, conclusion: Option<str>, run_attempt: u64, created_at: str,
+    started_at: Option<str>, completed_at: Option<str>, runner_name: Option<str>
 }
 
 @derive(std.Json)
@@ -30,6 +31,18 @@ priv struct Past { name: str, recipe: u64, conclusion: str, created: i64, starte
 // means that the dependencies are wrong.
 priv const TOLERANCE: i64 = 5
 priv const LONG_WAIT: i64 = 60
+// GitHub cancels a job that no hosted runner takes within 15 minutes. The job list
+// does not give that reason, so the time and the missing runner have to show it.
+priv const DROPPED_FROM: i64 = 895
+priv const DROPPED_TO: i64 = 910
+// With fewer attempts than this, one more failure moves the rate by several points.
+priv const FEW: u64 = 30
+
+/// What a recorded attempt says about chance. Only the first three are simulated.
+@derive(Copy, Eq)
+priv enum Kind { Passed, Dropped, Temporary, Defect, Cancelled, Copied }
+
+priv struct Attempt { name: str, created: i64, kind: Kind, past: Recorded }
 
 /// Printable ASCII only, so that a name from a file cannot control a terminal.
 priv fn clean(name: str) -> str {
@@ -166,10 +179,14 @@ priv fn seconds(stamp: str) -> i64 fails { Refusal } {
     std.time.between(zero, time).ns / 1000000000
 }
 
-priv fn read_run(raw: str, recipes: Vec<Recipe>) -> Vec<Past> fails { Refusal } {
-    let run = std.json.decode<Listing>(raw) catch {
-        std.json.Bad { .. } => fail Refusal { message: "The second file is not a job list from the GitHub API. Save it with gh api \"repos/{owner}/{repo}/actions/runs/RUN_ID/jobs?per_page=100\"." }
+priv fn read_listing(raw: str, place: str) -> Listing fails { Refusal } {
+    std.json.decode<Listing>(raw) catch {
+        std.json.Bad { .. } => fail Refusal { message: "$place is not a job list from the GitHub API. Save it with gh api \"repos/{owner}/{repo}/actions/runs/RUN_ID/jobs?per_page=100\"." }
     }
+}
+
+priv fn read_run(raw: str, recipes: Vec<Recipe>) -> Vec<Past> fails { Refusal } {
+    let run = read_listing(raw, "The second file")?
     if run.jobs.is_empty() { fail Refusal { message: "The run has no jobs." } }
     if run.total_count > run.jobs.len() {
         fail Refusal { message: "The file has ${run.jobs.len()} of the ${run.total_count} jobs in the run. Save it with per_page=100. Runs with more than 100 jobs are not supported." }
@@ -246,7 +263,70 @@ priv fn listed(names: Vec<str>) -> str {
     move text
 }
 
-pub fn import_actions(workflow: str, listing: str) -> Import fails { Refusal } {
+priv fn kind_of(job: Record, run: Listing, created: i64, started: i64, completed: i64) -> Kind {
+    // A partial rerun repeats the old result of the other jobs with a new creation time.
+    if started < created - TOLERANCE { return .Copied }
+    let conclusion = job.conclusion ?? ""
+    if conclusion == "success" || conclusion == "neutral" { return .Passed }
+    let queued = completed - created
+    if (job.runner_name ?? "").is_empty() {
+        return if conclusion == "cancelled" && queued >= DROPPED_FROM && queued <= DROPPED_TO { .Dropped } else { .Cancelled }
+    }
+    if conclusion == "cancelled" { return .Cancelled }
+    // The commit is the same in a rerun, so a later pass means that the failure was temporary.
+    if run.jobs.any({ other => other.name == job.name && other.run_attempt > job.run_attempt && (other.conclusion ?? "") == "success" }) { return .Temporary }
+    .Defect
+}
+
+priv fn ticks_between(from: i64, to: i64) -> u64 { std.num.clamp(to - from, 0, 1000000).to_u64() }
+
+/// Add the attempts of one run. Returns false if the file holds only part of the run.
+priv fn read_attempts(raw: str, place: str, mut seen: Set<u64>, mut all: Vec<Attempt>) -> bool fails { Refusal } {
+    let run = read_listing(raw, place)?
+    if run.total_count > run.jobs.len() { return false }
+    for job in run.jobs {
+        let conclusion = job.conclusion ?? "skipped"
+        if conclusion == "skipped" || !seen.insert(job.id) { continue }
+        let created = seconds(job.created_at)?
+        let started = seconds(job.started_at ?? job.created_at)?
+        let completed = seconds(job.completed_at ?? job.created_at)?
+        let kind = kind_of(job, run, created, started, completed)
+        let past = if kind is .Dropped { Recorded { wait: ticks_between(created, completed), run: 0, passed: false } }
+            else { Recorded { wait: ticks_between(created, started), run: std.num.max(ticks_between(started, completed), 1), passed: kind is .Passed } }
+        all.push(Attempt { name: job.name.clone(), created, kind, past })
+    }
+    true
+}
+
+priv fn count(own: Vec<Attempt>, kind: Kind) -> u64 {
+    let n: u64 = 0
+    for one in own { if one.kind == kind { n += 1 } }
+    n
+}
+
+priv fn table_row(name: str, own: Vec<Attempt>) -> str {
+    let waits: Vec<u64> = []
+    for one in own { if one.kind is .Passed { waits.push(one.past.wait) } }
+    waits.sort()
+    let result = shorten(name, 40)
+    while result.len() < 40 { result.push(" ") }
+    for kind in [Kind.Passed, .Dropped, .Temporary, .Defect, .Cancelled, .Copied] { result.push(pad("${count(own, kind)}", 10)) }
+    let n = waits.len()
+    result.push(if n == 0 { "         -         -" } else { "${pad("${waits[(n - 1) / 2]}", 10)}${pad("${waits[n - 1]}", 10)}" })
+    result.push("\n")
+    move result
+}
+
+priv const TABLE_HEAD: str = """
+    Recorded attempts. The simulation repeats those that passed, were dropped or failed temporarily.
+    Dropped: no runner for 15 minutes. Temporary: passed in a rerun. Waits are in seconds, of passes.
+                                                passed   dropped temporary    defect cancelled    copied  mid wait  max wait
+
+    """
+
+/// Make a flow from one run. `history` holds the job lists of more runs. With at
+/// least one, each task gets the recorded attempts of the job with its name.
+pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import fails { Refusal } {
     let recipes = read_recipes(workflow)?
     let every = read_run(listing, recipes)?
     // The first task in a flow starts first, so keep the order of the real run.
@@ -259,11 +339,26 @@ pub fn import_actions(workflow: str, listing: str) -> Import fails { Refusal } {
     }
     if jobs.is_empty() { fail Refusal { message: "Every job in the run was skipped." } }
 
+    let attempts: Vec<Attempt> = []
+    let seen: Set<u64> = Set.new()
+    let partial: u64 = 0
+    // Read the run itself last. A history file can also hold its reruns, which show
+    // that a failure was temporary.
+    for i in 0..history.len() {
+        if !read_attempts(history[i], "History file ${i + 1}", mut seen, mut attempts)? { partial += 1 }
+    }
+    if !history.is_empty() { let _ = read_attempts(listing, "The second file", mut seen, mut attempts)? }
+    // Make the order of the files irrelevant.
+    attempts.sort_by { a, b => a.created.cmp(b.created) }
+
     let opened = jobs[0].created
     for job in jobs { opened = std.num.min(opened, job.created) }
     let names = name_tasks(jobs)
     let broken: Vec<str> = []
     let slow: Vec<str> = []
+    let few: Vec<str> = []
+    let cut: Vec<str> = []
+    let table = ""
     let renamed: u64 = 0
     let tasks: Vec<Job> = []
     for i in 0..jobs.len() {
@@ -278,11 +373,24 @@ pub fn import_actions(workflow: str, listing: str) -> Import fails { Refusal } {
         if late > TOLERANCE || late < 0 - TOLERANCE {
             fail Refusal { message: "The needs of \"${names[i]}\" do not fit its times: GitHub created it at ${job.created - opened} s, but its needs ended at ${ready - opened} s. Use the workflow file from the commit of the run." }
         }
-        if broke(job) { broken.push(names[i].clone()) }
-        if job.started - ready > LONG_WAIT { slow.push("${names[i]} (${job.started - ready} s)") }
+        let own = attempts.filter { one => one.name == job.name }
+        let usable: Vec<Recorded> = []
+        for one in own { if one.kind is .Passed | .Dropped | .Temporary { usable.push(one.past) } }
+        if !history.is_empty() {
+            table.push(table_row(names[i], own))
+            if usable.len() < FEW { few.push("${names[i]} (${usable.len()})") }
+        }
+        if usable.len() > HISTORY_MAX {
+            cut.push(names[i].clone())
+            usable = usable.slice(usable.len() - HISTORY_MAX, usable.len())
+        }
+        // Recorded attempts bring their own waits and results.
+        let fixed = usable.is_empty()
+        if fixed && broke(job) { broken.push(names[i].clone()) }
+        if fixed && job.started - ready > LONG_WAIT { slow.push("${names[i]} (${job.started - ready} s)") }
         if names[i] != job.name { renamed += 1 }
         tasks.push(Job { id: names[i].clone(), deps: move deps, ticks: std.num.max(job.completed - ready, 1).to_u64(),
-            units: 1, cost: 1, timeout: 1000000, retries: 0, fail_pct: 0 })
+            units: 1, cost: 1, timeout: 1000000, retries: 0, fail_pct: 0, history: move usable })
     }
 
     let warnings: Vec<str> = []
@@ -291,15 +399,26 @@ pub fn import_actions(workflow: str, listing: str) -> Import fails { Refusal } {
     if !slow.is_empty() { warnings.push("These jobs waited more than $LONG_WAIT s to start. The wait is part of their ticks, so a simulation with fewer workers can count it twice: ${listed(slow)}") }
     if renamed > 0 { warnings.push("$renamed job names were changed to be unique and at most $ID_MAX ASCII characters.") }
 
+    if partial > 0 { warnings.push("History files left out because they hold only part of a run: $partial. Runs with more than 100 job records are not supported.") }
+    let others: Vec<str> = []
+    for one in attempts {
+        let name = clean(one.name)
+        if !jobs.any({ job => job.name == one.name }) && !others.contains(name) { others.push(move name) }
+    }
+    if !others.is_empty() { warnings.push("These recorded jobs are not in the run to simulate, so they are left out: ${listed(others)}") }
+    if !few.is_empty() { warnings.push("These jobs have fewer than $FEW recorded attempts to repeat, so their rates are uncertain: ${listed(few)}") }
+    if !cut.is_empty() { warnings.push("Only the newest $HISTORY_MAX recorded attempts are used for: ${listed(cut)}") }
+
     let flow = Flow { seed: 0, workers: tasks.len(), capacity: tasks.len(), budget: 1000000000, cancel: 0, tasks: move tasks }
     let problem = validate(flow)
     if problem != "" { fail Refusal { message: "The run does not make a valid workflow: $problem" } }
-    Import { flow: move flow, warnings: move warnings }
+    Import { flow: move flow, warnings: move warnings, table: if table.is_empty() { table } else { "$TABLE_HEAD$table" } }
 }
 
-/// A flow as JSON with one task per line, which is easy to edit by hand.
+/// A flow as JSON with one task per line, which is easy to edit by hand. Recorded
+/// attempts go on their own line.
 pub fn flow_text(f: Flow) -> str {
     let rows: Vec<str> = []
-    for j in f.tasks { rows.push("    ${std.json.encode(j)}") }
+    for j in f.tasks { rows.push("    ${std.json.encode(j).replace(",\"history\":[", ",\n      \"history\":[")}") }
     "{\n  \"seed\": ${f.seed}, \"workers\": ${f.workers}, \"capacity\": ${f.capacity}, \"budget\": ${f.budget}, \"cancel\": ${f.cancel},\n  \"tasks\": [\n${std.text.join(rows, ",\n")}\n  ]\n}\n"
 }

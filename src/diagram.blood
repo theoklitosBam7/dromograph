@@ -20,7 +20,7 @@ pub fn diagram(t: Trace) -> str fails { mermaid.Error } {
     }
     for e in t.events {
         let task = "J${e.task}"
-        let arrow = if e.state == "start" { "S->>$task" } else { "$task-->>S" }
+        let arrow = if e.state == "start" || e.state == "wait" { "S->>$task" } else { "$task-->>S" }
         src.push("$arrow: t+${e.tick} ${e.state} attempt ${e.attempt}\n")
     }
     mermaid.render_svg(src, mermaid.Style.light())?

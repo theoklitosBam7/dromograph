@@ -9,19 +9,28 @@ pub enum Ending { Passed, Failed, TimedOut, Cancelled }
 pub enum Cause { Nothing, Dependency, Retry, Workers, Capacity }
 
 /// One attempt on the simulated clock. It could have started at `ready` and did
-/// start at `start`. `after` is the attempt whose end let it start.
-@derive(Copy)
+/// start at `start`. `after` is the attempt whose end let it start. It then waited
+/// for a runner until `launch`, which equals `end` if no runner came.
 pub struct Span {
-    task: u64, attempt: u64, ready: u64, start: u64, end: u64,
+    task: u64, attempt: u64, ready: u64, start: u64, launch: u64, end: u64,
     ending: Ending, cause: Cause, after: Option<u64>, critical: bool
 }
 
 /// `chain` lists the attempts that decided the finish time, in order. Each one
 /// starts exactly when the one before it ends. `floor` is the time the longest
-/// dependency path needs with one attempt per task and no resource limits.
+/// dependency path needs with one attempt per task and no resource limits. A task
+/// with recorded attempts counts with its shortest pass and no wait for a runner.
 pub struct Study {
     spans: Vec<Span>, chain: Vec<u64>,
     finish: u64, floor: u64, spent: u64, wasted: u64, passed: bool
+}
+
+priv fn least_ticks(j: Job) -> u64 {
+    let least: Option<u64> = .None
+    for past in j.history {
+        if past.passed && past.run < (least ?? std.u64.MAX) { least = .Some(past.run) }
+    }
+    std.num.min(least ?? j.ticks, j.timeout)
 }
 
 pub fn longest_path(f: Flow) -> u64 {
@@ -36,7 +45,7 @@ pub fn longest_path(f: Flow) -> u64 {
             for d in deps[i] {
                 if ends[d] > start { start = ends[d] }
             }
-            let end = start + std.num.min(f.tasks[i].ticks, f.tasks[i].timeout)
+            let end = start + least_ticks(f.tasks[i])
             if end > ends[i] {
                 ends[i] = end
                 changed = true
@@ -87,7 +96,7 @@ priv fn begin(t: Trace, deps: Vec<u64>, spans: Vec<Span>, latest: Vec<Option<u64
             if spans[s].end == e.tick && spans[s].start < e.tick { after = .Some(s) }
         }
     }
-    Span { task: e.task, attempt: e.attempt, ready, start: e.tick, end: e.tick,
+    Span { task: e.task, attempt: e.attempt, ready, start: e.tick, launch: e.tick, end: e.tick,
         ending: .Cancelled, cause, after, critical: false }
 }
 
@@ -100,8 +109,16 @@ pub fn study(t: Trace) -> Study {
     let wasted: u64 = 0
     for k in 0..t.events.len() {
         let e = t.events[k]
-        if e.state == "start" {
+        if e.state == "start" && latest[e.task] is .Some(open) {
+            if spans[open].attempt == e.attempt {
+                spans[open].launch = e.tick
+                continue
+            }
+        }
+        if e.state == "start" || e.state == "wait" {
             let s = begin(t, deps[e.task], spans, latest, k)
+            // Until the runner starts, the attempt has only waited.
+            if e.state == "wait" { s.launch = std.u64.MAX }
             latest[e.task] = .Some(spans.len())
             spans.push(s)
             continue
@@ -118,6 +135,7 @@ pub fn study(t: Trace) -> Study {
         // Cancelling a queued retry must not reopen the attempt that failed.
         if ending is .Cancelled && !(spans[open].ending is .Cancelled) { continue }
         spans[open].end = e.tick
+        spans[open].launch = std.num.min(spans[open].launch, e.tick)
         spans[open].ending = ending
         if !(ending is .Passed) { wasted += t.flow.tasks[e.task].cost }
     }
@@ -146,8 +164,16 @@ pub fn ending_name(e: Ending) -> str {
 
 pub fn attempt_name(t: Trace, s: Span) -> str { "${t.flow.tasks[s.task].id} #${s.attempt}" }
 
-/// Why the attempt started when it did.
+/// Why the attempt started when it did, and how long it waited for a runner.
 pub fn reason(t: Trace, all: Study, s: Span) -> str {
+    let why = start_reason(t, all, s)
+    let waited = s.launch - s.start
+    if waited == 0 { return why }
+    if s.launch < s.end { return "$why, then waited $waited for a runner" }
+    "$why, then got no runner in $waited"
+}
+
+priv fn start_reason(t: Trace, all: Study, s: Span) -> str {
     let .Some(before) = s.after else { return "started at once" }
     let name = attempt_name(t, all.spans[before])
     let waited = s.start - s.ready
@@ -169,7 +195,8 @@ pub fn headline(t: Trace, s: Study) -> str {
 
 pub fn explanation(t: Trace, s: Study) -> str {
     let result = "${headline(t, s)}\n"
-    result.push("The longest dependency path needs ${s.floor} ticks without failures or waiting.\n")
+    let shortest = if has_history(t.flow) { ", with the shortest recorded pass of each job" } else { "" }
+    result.push("The longest dependency path needs ${s.floor} ticks without failures or waiting$shortest.\n")
     result.push("Attempts that did not pass cost ${s.wasted} of the ${s.spent} spent.\n\nWhat decided the finish time:\n")
     for i in s.chain {
         let one = s.spans[i]

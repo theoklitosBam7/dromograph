@@ -202,6 +202,7 @@ pub fn fates_report(t: Trace, a: Atlas, all: Vec<Fate>) -> str {
     result.push(if t.version == 1 {
         "Failures in a version 1 trace are correlated, so these pass rates can mislead.\nRun fates on the workflow file for independent failures.\n\n"
     } else { "Pass rates are estimates, usually within 3 points for this simulated model.\n\n" })
+    if has_history(f) { result.push("Some tasks repeat recorded attempts. The rates are only as good as that history.\n\n") }
     if odds_at(a, f.workers, f.capacity) is .Some(now) {
         result.push("now    ${now.workers} workers, ${now.capacity} units   ${describe_odds(now)}\n")
     }

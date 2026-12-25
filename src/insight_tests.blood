@@ -12,8 +12,8 @@ priv fn traced(move f: Flow) -> Trace {
 }
 
 // The chain must account for every tick from zero to the finish.
-priv fn accounts_for_every_tick(seed: u64) -> bool {
-    let t = traced(varied(seed))
+priv fn accounts_for_every_tick(move f: Flow) -> bool {
+    let t = traced(move f)
     let s = study(t)
     if s.chain.is_empty() { return s.spans.is_empty() && s.finish == 0 }
     let clock: u64 = 0
@@ -24,7 +24,7 @@ priv fn accounts_for_every_tick(seed: u64) -> bool {
     }
     for one in s.spans {
         let waited = one.cause is .Workers | .Capacity
-        if one.ready > one.start || waited != (one.start > one.ready) { return false }
+        if one.launch < one.start || one.launch > one.end || one.ready > one.start || waited != (one.start > one.ready) { return false }
         if one.after is .Some(before) {
             if s.spans[before].end != one.start { return false }
         } else if one.start != 0 { return false }
@@ -33,7 +33,22 @@ priv fn accounts_for_every_tick(seed: u64) -> bool {
 }
 
 test "the deciding chain covers the whole run" {
-    verify.property(seed: 7, trials: 400) { mut t => accounts_for_every_tick(t.draw<u64>()) }
+    verify.property(seed: 7, trials: 400) { mut t => accounts_for_every_tick(varied(t.draw<u64>())) }
+    verify.property(seed: 8, trials: 400) { mut t => accounts_for_every_tick(recorded(t.draw<u64>())) }
+}
+
+test "an explanation names the wait for a runner" {
+    let f = Flow { seed: 0, workers: 2, capacity: 2, budget: 9, cancel: 0, tasks: [
+        job("a", 3), Job { deps: ["a"], history: [Recorded { wait: 303, run: 219, passed: true }], ..job("mac", 1) }
+    ] }
+    let t = traced(f.clone())
+    let s = study(t)
+    assert reason(t, s, s.spans[1]) == "needed a #1, then waited 303 for a runner"
+    assert s.finish == 525 && s.floor == 222
+    f.tasks[1].history = [Recorded { wait: 900, run: 0, passed: false }]
+    let lost = traced(move f)
+    let l = study(lost)
+    assert reason(lost, l, l.spans[1]) == "needed a #1, then got no runner in 900"
 }
 
 test "a wait names the limit that was full and the attempt that freed it" {
@@ -59,7 +74,7 @@ test "cancelling a queued retry keeps the failed attempt" {
     let s = study(traced(move f))
     // B fails at 1 and is still queued when the run is cancelled at 2.
     let b: Vec<Span> = []
-    for one in s.spans { if one.task == 1 { b.push(one) } }
+    for one in s.spans { if one.task == 1 { b.push(one.clone()) } }
     assert b.len() == 1
     assert b[0].ending is .Failed && b[0].end == 1
     assert !s.passed && s.finish == 2

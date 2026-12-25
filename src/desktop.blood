@@ -90,13 +90,17 @@ priv fn draw_lanes(s: Viewer, mut v: ui.View<Nav>, p: Plot) {
     for one in r.study.spans {
         if one.task < p.first || one.task >= p.last { continue }
         let y = p.lanes + p.row * (one.task - p.first).to_f32() + p.row / 2.0
-        let x = p.x(one.start.to_f32())
+        let begin = p.x(one.start.to_f32())
+        // Without a runner only the end is drawn, left of its tick so the playhead cannot hide it.
+        let x = p.x(one.launch.to_f32()) - (if one.launch == one.end { 2.0 } else { 0.0 })
         let w = std.num.max(p.x(one.end.to_f32()) - x, 2.0)
         let ink = color(ending_color(one.ending, one.critical), if one.start > now { 0.28 } else { 1.0 })
-        // Dots mark time spent ready but waiting for a worker or units.
+        // Dots mark time spent ready but waiting for a worker, units or a runner. They
+        // are larger where the wait decided the finish time.
         let dot = p.x(one.ready.to_f32()) + 3.0
         while dot < x - 3.0 {
-            mark(mut v, dot, y - 1.0, 2.0, 2.0, color(AMBER, if one.ready > now { 0.28 } else { 1.0 }), 1.0)
+            let size: f32 = if one.critical && dot >= begin { 4.0 } else { 2.0 }
+            mark(mut v, dot, y - size / 2.0, size, size, color(AMBER, if one.ready > now { 0.28 } else { 1.0 }), size / 2.0)
             dot += std.num.max(7.0, p.width / 100.0)
         }
         let thick: f32 = if one.critical { 7.0 } else { 3.0 }
@@ -108,7 +112,7 @@ priv fn draw_lanes(s: Viewer, mut v: ui.View<Nav>, p: Plot) {
             let from = r.study.spans[before].task
             if from < p.first || from >= p.last || from == one.task { continue }
             let other = p.lanes + p.row * (from - p.first).to_f32() + p.row / 2.0
-            mark(mut v, x - 0.75, std.num.min(y, other), 1.5, (y - other).abs(), color(BONE, if one.start > now { 0.28 } else { 0.8 }))
+            mark(mut v, begin - 0.75, std.num.min(y, other), 1.5, (y - other).abs(), color(BONE, if one.start > now { 0.28 } else { 0.8 }))
         }
     }
 }

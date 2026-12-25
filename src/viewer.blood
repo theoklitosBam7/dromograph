@@ -212,6 +212,7 @@ pub fn status(s: Viewer, task: u64) -> str {
         let e = r.trace.events[k]
         if e.task != task { continue }
         return match e.state {
+            "wait" => "no runner"
             "start" => "running"
             "success" => "passed"
             "failure" => "failed"
@@ -228,7 +229,7 @@ pub fn status_color(state: str) -> u32 {
     match state {
         "running" => BONE
         "failed" => ARTERY
-        "timed out" | "no budget" | "queued" => AMBER
+        "timed out" | "no budget" | "queued" | "no runner" => AMBER
         "cancelled" => VEIN
         _ => ASH
     }
@@ -265,9 +266,12 @@ pub fn details(s: Viewer) -> Vec<str> {
     let t = s.readings[s.selected].trace
     let e = t.events[s.cursor]
     let j = t.flow.tasks[e.task]
+    let passes: u64 = 0
+    for past in j.history { if past.passed { passes += 1 } }
     [
         "workers ${e.active}   units ${e.units}   spent ${e.spent}",
-        "duration ${j.ticks}   timeout ${j.timeout}   retries ${j.retries}   failure ${j.fail_pct}%",
+        if j.history.is_empty() { "duration ${j.ticks}   timeout ${j.timeout}   retries ${j.retries}   failure ${j.fail_pct}%" }
+        else { "recorded attempts ${j.history.len()}   passed $passes   timeout ${j.timeout}   retries ${j.retries}" },
         "per attempt   units ${j.units}   cost ${j.cost}"
     ]
 }
@@ -279,14 +283,21 @@ pub fn diagnosis(s: Viewer) -> str {
     let e = t.events[s.cursor]
     let j = t.flow.tasks[e.task]
     match e.state {
-        "start" => {
+        "start" | "wait" => {
             for one in r.study.spans {
                 if one.task == e.task && one.attempt == e.attempt { return "Start: ${reason(t, r.study, one)}" }
             }
             "Start"
         }
-        "failure" => "Injected failure: draw ${sample(t.version, t.flow.seed, e.task, j.id, e.attempt)} below threshold ${j.fail_pct}"
-        "timeout" => "Deadline exceeded: ${j.ticks} ticks needed, ${j.timeout} allowed"
+        "failure" => {
+            if j.history.is_empty() {
+                return "Injected failure: draw ${sample(t.version, t.flow.seed, e.task, j.id, e.attempt)} below threshold ${j.fail_pct}"
+            }
+            let past = plan(j, t.flow.seed, e.attempt)
+            if past.run == 0 { "No runner came in ${past.wait} ticks, as in a recorded attempt" }
+            else { "Failed after ${past.run} ticks, as in a recorded attempt" }
+        }
+        "timeout" => "Deadline exceeded: ${plan(j, t.flow.seed, e.attempt).run} ticks needed, ${j.timeout} allowed"
         "budget" => "Budget exhausted: ${t.flow.budget - e.spent} remaining"
         "blocked" => {
             for k in 0..s.cursor {

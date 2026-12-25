@@ -160,6 +160,21 @@ test "a full-size flow keeps the current task and the keys on an 80 by 24 screen
     assert panel.contains("Fates, seeds 0 to 99") && panel.contains("next failing fate")
 }
 
+test "both kinds of runner wait read on an 80 by 24 screen" {
+    let s = opened(Flow { seed: 0, workers: 2, capacity: 2, budget: 9, cancel: 0, tasks: [
+        Job { history: [Recorded { wait: 30, run: 30, passed: true }], ..job("mac", 1) },
+        Job { history: [Recorded { wait: 40, run: 0, passed: false }], ..job("lost", 1) }
+    ] })
+    let text = screen(s, 80, 24)
+    // `mac` decides the finish, so its lines are heavy. `lost` ends without running.
+    assert text.contains("┅━") && text.contains("┄✗") && !text.contains("─✗")
+    go(mut s, .Seek { tick: 40 })
+    let failed = screen(s, 80, 24)
+    assert failed.contains("No runner came in 40 ticks") && failed.contains("recorded attempts 1   passed 0")
+    go(mut s, .First)
+    assert screen(s, 80, 24).contains("no runner")
+}
+
 test "the terminal chart shows failure and waiting without color" {
     let f = flaky()
     f.seed = 45

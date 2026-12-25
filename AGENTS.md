@@ -14,11 +14,11 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 
 ## Invariants
 
-**Replay.** A saved trace replays only if `simulate` returns identical events for its version. A change to event order, event fields or the failure draw therefore needs a new `VERSION`, with every older version still replayable. `tests/v1-trace.json` is a real v1 trace, so never regenerate it. Read [workflow semantics](README.md#workflow-semantics) before changing `model.blood`, `engine.blood` or `trace.blood`.
+**Replay.** A saved trace replays only if `simulate` returns identical events for its version. A change to event order, event fields or the failure draw therefore needs a new `VERSION`, with every older version still replayable. `tests/v1-trace.json` and `tests/v2-trace.json` were saved by the programs of those versions, so never regenerate them. Read [workflow semantics](README.md#workflow-semantics) before changing `model.blood`, `engine.blood` or `trace.blood`.
 
 **Fates.** Pass rates are estimates from seeds 0 to 999, so present them as estimates. Failures must stay independent across tasks and attempts. All pool sizes use the same seeds, which keeps comparisons between sizes fair.
 
-**Deciding chain.** The chain from `study` accounts for every tick from zero to the finish, and each attempt starts when the one before it ends. A new reason to wait in the scheduler needs a matching `Cause` in `insight.blood`.
+**Deciding chain.** The chain from `study` accounts for every tick from zero to the finish, and each attempt starts when the one before it ends. The wait for a runner is part of an attempt, from `start` to `launch`. Any other new reason to wait in the scheduler needs a matching `Cause` in `insight.blood`.
 
 **Determinism.** Threaded and inline runs give byte-identical stdout. Send host timing and error messages to stderr.
 
@@ -33,7 +33,7 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 - **Desktop chart:** draw with `paint_rect` and `paint_text`. `v.canvas` drops everything past 256 strokes, and a 128-task run needs more.
 - **Writing files:** all trace writes go through `publish.blood`, which refuses existing paths and aliases. Read the [trace output policy](README.md#trace-output-policy) before changing it.
 - **MCP tools:** accept bounded inline data only, with no paths or file access. The limits are in [MCP tools](README.md#mcp-tools).
-- **GitHub Actions import:** refuse a run instead of guessing its dependencies. The check against each job's `created_at` time is what catches a wrong workflow file. Pass every name from the files through `clean` before you print it.
+- **GitHub Actions import:** refuse a run instead of guessing its dependencies. The check against each job's `created_at` time is what catches a wrong workflow file. Pass every name from the files through `clean` before you print it. Only attempts that say something about chance go into a task's `history`; the table in [Several runs](README.md#several-runs) says which.
 - **Session imports:** print only allowlisted event categories, never payloads. Use synthetic or sanitized fixtures.
 
 ## Verify

@@ -1,4 +1,5 @@
 # A synthetic workflow. `examples/actions-jobs.json` is an invented run of it.
+# `examples/actions-history.json` is another one, with its rerun.
 name: CI
 on: pull_request
 jobs:

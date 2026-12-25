@@ -37,11 +37,14 @@ with tempfile.TemporaryDirectory() as root:
     assert out.stat().st_mode & 0o077 == 0
     assert cli("replay", out).stdout == cli("run", source).stdout
     trace = json.loads(out.read_bytes())
-    assert trace["version"] == 2
+    assert trace["version"] == 3
     # Saved by the last program that wrote version 1. It must replay, but not as version 2.
     old = Path("tests/v1-trace.json")
     assert b"canary #1   failure" in cli("replay", old).stdout
     assert b"version 1 trace are correlated" in cli("fates", old).stdout
+    # Saved by the last program that wrote version 2.
+    second = Path("tests/v2-trace.json")
+    assert b"unit-tests #3   failure" in cli("replay", second).stdout
     renamed = Path(root, "renamed")
     renamed.write_text(json.dumps(dict(json.loads(old.read_bytes()), version=2)))
     assert refused(cli("replay", renamed), b"does not replay")
@@ -93,19 +96,26 @@ def rpc(messages):
     assert all(r["jsonrpc"] == "2.0" for r in replies)
     return {r.get("id"):r for r in replies}
 
+# The test job repeats one of three recorded attempts, and the last one failed.
+past = [dict(wait=0, run=4, passed=True), dict(wait=3, run=2, passed=True), dict(wait=9, run=0, passed=False)]
+history = dict(flow, tasks=[dict(t, history=past) if t["id"] == "test" else t for t in flow["tasks"]])
+
 r = rpc([init, ready, request(2,"tools/list"), call(3,"simulate",flow),
          call(4,"validate",flow), call(5,"replay",trace),
          call(6,"simulate",dict(flow,path="forbidden")),
          call(7,"validate",dict(flow,tasks=flow["tasks"]*9)),
          call(8,"validate",dict(flow,tasks=[dict(flow["tasks"][0],extra=True)])),
-         call(9,"replay",dict(trace,version=3)), call(10,"explain",flow),
-         call(11,"forecast",flow), call(12,"replay",json.loads(Path("tests/v1-trace.json").read_bytes())), "{"])
+         call(9,"replay",dict(trace,version=4)), call(10,"explain",flow),
+         call(11,"forecast",flow), call(12,"replay",json.loads(Path("tests/v1-trace.json").read_bytes())),
+         call(13,"replay",json.loads(Path("tests/v2-trace.json").read_bytes())), call(14,"forecast",history),
+         call(15,"replay",dict(trace,version=2,flow=history)),
+         call(16,"validate",dict(flow,tasks=[dict(flow["tasks"][0],history=[dict(past[0],extra=1)])])), "{"])
 assert r[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {t["name"] for t in r[2]["result"]["tools"]} == {"validate","simulate","explain","forecast","replay"}
 assert r[3]["result"]["structuredContent"] == trace
-for i in (4,5,12):
+for i in (4,5,12,13):
     assert r[i]["result"]["structuredContent"]["valid"]
-for i in (6,7,8,9):
+for i in (6,7,8,9,15,16):
     assert r[i]["result"]["isError"]
 why = r[10]["result"]["structuredContent"]
 assert [(s["task"], s["attempt"], s["start"], s["end"]) for s in why["steps"]] == [
@@ -113,7 +123,7 @@ assert [(s["task"], s["attempt"], s["start"], s["end"]) for s in why["steps"]] =
 odds = r[11]["result"]["structuredContent"]
 
 def draw(seed, text):
-    """The version 2 draw, from the xxHash64 specification for inputs of 4 to 7 bytes."""
+    """The hash behind the draws since version 2, from the xxHash64 specification for inputs of 4 to 7 bytes."""
     top = 2**64
     p1, p2, p3, p5 = 0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9, 0x27D4EB2F165667C5
     turn = lambda x, bits: (x << bits | x >> 64 - bits) % top
@@ -125,12 +135,16 @@ def draw(seed, text):
         h = turn(h ^ byte * p5 % top, 11) * p1 % top
     h = (h ^ h >> 33) * p2 % top
     h = (h ^ h >> 29) * p3 % top
-    return (h ^ h >> 32) % 100
+    return h ^ h >> 32
 
 # The test job fails below 55 and has one retry. Nothing else can fail.
-doomed = [s for s in range(1000) if draw(s, "test#1") < 55 and draw(s, "test#2") < 55]
+doomed = [s for s in range(1000) if draw(s, "test#1") % 100 < 55 and draw(s, "test#2") % 100 < 55]
 assert odds["fates"] == 1000 and odds["current"]["passed"] == 1000 - len(doomed)
 assert odds["failing_seeds"] == doomed[:20]
+unlucky = [s for s in range(1000) if draw(s, "test#1") % 3 == 2 and draw(s, "test#2") % 3 == 2]
+repeated = r[14]["result"]["structuredContent"]
+assert 0 < len(unlucky) and repeated["current"]["passed"] == 1000 - len(unlucky)
+assert repeated["failing_seeds"] == unlucky[:20]
 assert r[None]["error"]["code"] == -32700
 meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28",
         "io.modelcontextprotocol/clientCapabilities":{}}
@@ -205,7 +219,62 @@ with tempfile.TemporaryDirectory() as root:
     renamed = tasks(imported(jobs={"Test on windows-latest": {"name": odd}, "Test on ubuntu-latest": {"name": odd}}))
     assert len(renamed) == 7 and max(map(len, renamed)) == 100 and all(n.isascii() and n.isprintable() for n in renamed)
 
+    # The history file has one run and its rerun, with every kind of attempt.
+    recorded = Path("examples/actions-history.json")
+    example = ("actions", "examples/actions.yml", "examples/actions-jobs.json")
+    def histories(p):
+        assert p.returncode == 0, p.stderr
+        return {t["id"]: [(h["wait"], h["run"], h["passed"]) for h in t.get("history", [])] for t in json.loads(p.stdout)["tasks"]}
+    def counts(p):
+        return {line[:40].strip(): line[40:].split() for line in p.stderr.decode().splitlines()[3:10]}
+    more = cli(*example, recorded)
+    assert tasks(more) == tasks(plain)
+    windows = "Test on windows-latest"
+    assert histories(more) == {
+        "changes": [(3, 7, True), (2, 7, True)], "Lint": [(4, 66, True)],
+        "build": [(3, 120, True), (901, 0, False), (240, 125, True)],
+        "Test on ubuntu-latest": [(3, 120, True), (3, 118, True)],
+        windows: [(9, 290, True), (5, 240, False), (6, 274, True)],
+        "Browser tests": [(6, 200, True)], "publish / upload": [(4, 30, True)]}
+    # Passed, dropped, temporary, defect, cancelled, copied, middle wait, longest wait.
+    assert counts(more) == {
+        "changes": "2 0 0 0 0 1 2 3".split(), "Lint": "1 0 0 2 0 0 4 4".split(),
+        "build": "2 1 0 0 0 0 3 240".split(), "Test on ubuntu-latest": "2 0 0 0 0 1 3 3".split(),
+        windows: "2 0 1 0 0 0 6 9".split(), "Browser tests": "1 0 0 0 1 0 6 6".split(),
+        "publish / upload": "1 0 0 0 0 0 4 4".split()}
+    assert b"fewer than 30 recorded attempts" in more.stderr
+    # The order of the files and repeated files change nothing.
+    assert cli(*example, recorded, "examples/actions-jobs.json", recorded).stdout == more.stdout
+    saved.write_bytes(more.stdout)
+    assert b"then waited" in cli("explain", saved).stdout
+    # Without its rerun, the run to simulate cannot show that a failure was temporary.
+    rerun = json.loads(recorded.read_bytes())
+    first = Path(root, "first.json")
+    jobs = [j for j in rerun["jobs"] if j["run_attempt"] == 1]
+    first.write_text(json.dumps(dict(total_count=len(jobs), jobs=jobs)))
+    alone = cli("actions", "examples/actions.yml", first, recorded)
+    assert histories(alone)[windows] == [(5, 240, False), (6, 274, True)]
+    # Lint has no usable attempt, so it keeps its recorded time and passes.
+    assert histories(alone)["Lint"] == [] and b"with their recorded time: Lint\n" in alone.stderr
+    def with_history(**fields):
+        path = Path(root, "history.json")
+        path.write_text(json.dumps({**rerun, **fields}))
+        return cli(*example, path)
+    assert with_history(jobs=[], total_count=0).returncode == 0
+    part = with_history(total_count=17)
+    assert b"only part of a run: 1." in part.stderr and histories(part)["build"] == [(3, 120, True)]
+    def edited(**fields):
+        return with_history(jobs=[dict(j, **fields) if j["id"] == 205 else j for j in rerun["jobs"]])
+    # A push or a person cancelled it, or its runner had already started.
+    for change in ({"completed_at": "2026-01-06T09:12:00Z"}, {"runner_name": "GitHub Actions 8"}):
+        assert counts(edited(**change))["build"][:5] == "2 0 0 0 1".split()
+    stranger = edited(name="old\x1b job")
+    assert b"are not in the run to simulate, so they are left out: old? job\n" in stranger.stderr
+    many = with_history(total_count=250, jobs=[dict(rerun["jobs"][0], id=1000 + i) for i in range(250)])
+    assert len(histories(many)["changes"]) == 200 and b"newest 200 recorded attempts are used for: changes" in many.stderr
+
     for p, reason in [
+        (cli(*example, "examples/demo.json"), b"History file 1 is not a job list"),
         (imported(jobs={"build": {"run_attempt": 2}}), b"attempt 2 of the run"),
         (imported(jobs={"build": {"name": "compile\x1b"}}), b'matches "compile?"'),
         (imported(jobs={"build": {"conclusion": None, "completed_at": None}}), b'"build" has not finished'),

@@ -37,7 +37,7 @@ blood build
 | `gui RUN...` | Opens one or more runs in the macOS window |
 | `replay TRACE` | Checks a trace and prints its events |
 | `diagram RUN` | Writes a sequence diagram to stdout as SVG |
-| `actions WORKFLOW JOBS` | Prints a workflow file made from a finished [GitHub Actions run](#github-actions-import) |
+| `actions WORKFLOW JOBS [HISTORY...]` | Prints a workflow file made from a finished [GitHub Actions run](#github-actions-import). Job lists of more runs add recorded waits and failures |
 | `mcp` | Serves the [MCP tools](#mcp-tools) on stdin and stdout |
 | `pi FILE`, `codex FILE` | Lists [event categories](#session-inspection) from a session file |
 
@@ -51,7 +51,7 @@ Both viewers draw one lane per task on the simulated clock:
 
 - A heavy line is an attempt that decided the finish time. The window joins these attempts into one trace from tick 0 to the end.
 - A thin line is an attempt that did not affect the finish time.
-- An amber dotted line is time a task was ready but had to wait for a worker or units.
+- An amber dotted line is time a task was ready but had to wait for a worker, units or a [runner](#several-runs). It is heavier where a wait for a runner decided the finish time.
 - Red marks a failure, amber a timeout and blue a cancellation. The terminal also ends these attempts with `✗`, `!` and `/`, so it stays readable with `NO_COLOR`.
 - Attempts that start after the playhead are dimmed.
 
@@ -112,7 +112,7 @@ dromograph actions ci.yml jobs.json > flow.json
 
 The shell replaces an existing file with each `>`. Dromograph itself makes no network request. The output from `gh run view --json jobs` does not work, because it leaves out the time when GitHub created each job.
 
-One tick is one second. Each job or matrix variant becomes a task, and `needs` becomes `deps`. A task lasts from the end of its last need to the end of the job, so it includes the wait for a runner. Workers and units start at the number of tasks, so nothing limits the run at first. Failure rates start at 0, because one run cannot show how often a job fails.
+One tick is one second. Each job or matrix variant becomes a task, and `needs` becomes `deps`. A task lasts from the end of its last need to the end of the job, so it includes the wait for a runner. Workers and units start at the number of tasks, so nothing limits the run at first. Failure rates start at 0, because one run cannot show how often a job fails. For that, add [several runs](#several-runs).
 
 - **Skipped jobs** have no task. The jobs after them take over their needs.
 - **Failed and cancelled jobs** pass in the simulation, with their recorded time. A warning names them, and also names the jobs that were skipped after them.
@@ -123,9 +123,51 @@ GitHub creates a job when its needs have ended. The import refuses a run if a jo
 
 The import accepts up to 100 jobs. Without changes, the simulated finish normally equals the real one. That shows that the import is consistent, not that a predicted change is correct. Job times also vary between runs, so one run can point at the wrong job.
 
+### Several runs
+
+One finished run hides long waits for a runner and jobs that never got one. Give more job lists after the first one, and each simulated attempt repeats one recorded attempt of the job with the same name: its wait, its duration and its result. Try it on the synthetic example, which has one run and its rerun:
+
+```sh
+FLOW=$(mktemp "${TMPDIR:-/tmp}/dromograph.XXXXXX")
+./dromograph actions examples/actions.yml examples/actions-jobs.json examples/actions-history.json > "$FLOW"
+./dromograph fates "$FLOW"
+```
+
+For your own runs, `filter=all` includes the reruns:
+
+```sh
+mkdir runs
+for id in $(gh run list --workflow ci.yml --status completed --limit 60 --json databaseId --jq '.[].databaseId'); do
+  gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100&filter=all" > "runs/$id.json"
+done
+dromograph actions ci.yml jobs.json runs/*.json > flow.json
+```
+
+The first job list still supplies the tasks and dependencies, so choose a run in which every job passed. Its own attempts count too. The order of the other files does not matter, and a job that appears twice counts once.
+
+| Recorded attempt | Use |
+| --- | --- |
+| Passed | A pass, with its wait and duration |
+| Dropped: cancelled after 15 minutes without a runner | A failure after that wait |
+| Temporary: failed, then passed in a rerun of the same run | A failure |
+| Defect: failed and never passed in that run | Left out, because it is probably not chance |
+| Cancelled for another reason | Left out |
+| Copied by GitHub into a partial rerun | Left out, because it is a duplicate |
+
+The import prints these counts for each job to stderr, with the middle and longest wait of the passes. It warns about jobs with fewer than 30 attempts to repeat, and uses at most the newest 200. The job list does not say why GitHub cancelled a job, so a drop is recognized by its missing runner and its time, 895 to 910 seconds.
+
+Keep these limits in mind:
+
+- **The period matters.** Runner shortages come and go, and old runs do not predict the next one. Import a recent period on its own to compare.
+- **Attempts are independent here.** In a real shortage, a rerun is likely to wait too, so real results can be worse.
+- **Retries start at 0.** A simulated retry starts at once, but on GitHub someone must restart the job after the run ends.
+- **Rates can be too low.** Failures that nobody reran, and waits that someone cancelled, are left out.
+
+A job holds its worker while it waits for a runner. To try a faster job, set its `history` to `[]` and change its `ticks`.
+
 ## Workflow semantics
 
-[The demo](examples/demo.json) is a small complete workflow. Every field is required, unknown fields are rejected, and numbers are unsigned integers.
+[The demo](examples/demo.json) is a small complete workflow. Every field is required except `history`, unknown fields are rejected, and numbers are unsigned integers.
 
 | Workflow field | Meaning |
 | --- | --- |
@@ -146,9 +188,11 @@ The import accepts up to 100 jobs. Without changes, the simulated finish normall
 | `cost` | Charge for each attempt; can be 0 |
 | `retries` | Extra attempts after a failure or timeout, 0 to 16 |
 | `fail_pct` | Failure threshold, 0 to 100 |
+| `history` | Optional. Up to 200 recorded attempts, which replace `ticks` and `fail_pct` |
 
-- **Timeouts:** an attempt times out when `ticks` is greater than `timeout`. If they are equal, it can still pass.
+- **Timeouts:** an attempt times out when `ticks` is greater than `timeout`. If they are equal, it can still pass. For a recorded attempt, `run` counts and `wait` does not.
 - **Failures:** an attempt fails if its draw is below `fail_pct`. The draw is the xxHash64 of the text `ID#ATTEMPT`, such as `test#1`, with `seed` as the hash seed, modulo 100. It does not depend on the position of the task in the file, so you can reorder tasks and keep the same failures.
+- **Recorded attempts:** an entry such as `{"wait": 303, "run": 219, "passed": true}` waits 303 ticks for a runner and then runs for 219. If no runner came, `run` is 0 and `passed` is false. The attempt takes its worker and units, and is charged, when the wait starts. The same hash, modulo the number of entries, selects the entry.
 - **Retries:** a failed attempt is queued again at once, but it can still wait for a worker or units.
 - **Budget:** each attempt is charged when it starts, with no refunds. A task that is ready but costs more than the remaining budget fails.
 - **Failed tasks:** a task that fails for good blocks every task that depends on it. Independent tasks continue.
@@ -168,7 +212,7 @@ RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dromograph.XXXXXX")
 
 A trace holds the workflow and its events. Replay simulates the workflow again and compares every event. This detects changes, but it does not prove who wrote the file.
 
-New traces have version 2. Version 1 traces still replay and open, and what-ifs on them keep the version 1 draw: (seed mod 100 + 7 × task position + 41 × earlier attempts) mod 100, with positions counted from 0. Those failures are correlated, so the pass rates of a version 1 trace can be far too high or too low. For independent failures, run `fates` on the workflow file.
+New traces have version 3, which added recorded attempts and the `wait` event. Traces of versions 1 and 2 still replay and open, but cannot have a `history`. What-ifs on a version 1 trace keep its draw: (seed mod 100 + 7 × task position + 41 × earlier attempts) mod 100, with positions counted from 0. Those failures are correlated, so the pass rates of a version 1 trace can be far too high or too low. For independent failures, run `fates` on the workflow file.
 
 Choose a new path each time, outside temporary storage if you want to keep the trace. Dromograph refuses any path that exists, including symlinks and other names for the input file. It writes the trace to a staging file that only you can read, then publishes it with a hard link, so readers never see a partial trace. The filesystem must support hard links.
 
@@ -278,12 +322,14 @@ Build before the smoke tests, because they run the built program.
 | 200 sampled histories | Order, attempts, retries, capacity, budget, cancellation and final states of a three-task workflow |
 | 128 enumerated inputs | The same rules for every input in a 7-bit set of three-task workflows |
 | An 11-state abstract model | Both completion orders and cancellation around a task with two dependencies |
-| 400 sampled histories | The deciding chain covers every tick from zero to the finish |
+| 400 sampled histories with recorded attempts | The same rules when attempts wait for a runner, fail, or get no runner |
+| 800 sampled histories, half with recorded attempts | The deciding chain covers every tick from zero to the finish |
+| Timelines worked out by hand | Every event for a recorded pass, failure, missing runner, timeout and cancelled wait |
 | Exact probabilities | Pass rates within 4.5 points for three independent tasks and for one task with a retry |
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |
 | Threaded and inline sweeps | Identical results for one workflow |
-| Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout |
-| Smoke tests | A saved version 1 trace, the version 2 draw against a separate Python version, trace files with six competing writers, MCP requests and limits, reports, SVG export, the import of a synthetic GitHub Actions run with its warnings and refusals, errors on stderr with an empty stdout, and the terminal viewer when its pseudo-terminal closes |
+| Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout, also with waits for a runner |
+| Smoke tests | Saved traces of versions 1 and 2, the failure draw and the choice of recorded attempts against a separate Python version, trace files with six competing writers, MCP requests and limits, reports, SVG export, the import of synthetic GitHub Actions runs with every kind of recorded attempt, its warnings and refusals, errors on stderr with an empty stdout, and the terminal viewer when its pseudo-terminal closes |
 
 These tests do not prove the scheduler correct for every workflow. The abstract model checks its own rules, not the scheduler code. No automated test sends input to the live window or to a real terminal.
 

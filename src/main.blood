@@ -10,8 +10,9 @@ priv const USAGE: str = """
       gui RUN...          open the macOS viewer
       replay TRACE        check a saved trace and print its events
       diagram RUN         write a sequence diagram as SVG to stdout
-      actions WORKFLOW JOBS
-                          print a workflow file made from a finished GitHub Actions run
+      actions WORKFLOW JOBS [HISTORY...]
+                          print a workflow file made from a finished GitHub Actions run;
+                          job lists of more runs add recorded waits and failures
       mcp                 serve the tools over stdio
       pi FILE | codex FILE
                           list event categories from a sanitized session
@@ -40,7 +41,11 @@ priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
 
 priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, ui.WindowHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if a.len() == 1 && a[0] == "mcp" { return serve() }
-    if a.len() == 3 && a[0] == "actions" { return actions(std.sys.Fs.read_text(a[1])?, std.sys.Fs.read_text(a[2])?)? }
+    if a.len() >= 3 && a[0] == "actions" {
+        let history: Vec<str> = []
+        for i in 3..a.len() { history.push(std.sys.Fs.read_text(a[i])?) }
+        return actions(std.sys.Fs.read_text(a[1])?, std.sys.Fs.read_text(a[2])?, history)?
+    }
     let viewer = a.len() > 1 && (a[0] == "tui" || a[0] == "gui")
     if a.len() < 2 || (!viewer && a.len() > (if a[0] == "run" { 3 } else { 2 })) { return refuse(USAGE) }
     if viewer {
@@ -84,8 +89,9 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
 }
 
 // Only the workflow goes to stdout, so that it can be redirected to a file.
-priv fn actions(workflow: str, listing: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let found = import_actions(workflow, listing) catch { Refusal { message } => return refuse(message) }
+priv fn actions(workflow: str, listing: str, history: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let found = import_actions(workflow, listing, history) catch { Refusal { message } => return refuse(message) }
+    if !found.table.is_empty() { std.sys.Stdio.eprintln(found.table) }
     for warning in found.warnings { std.sys.Stdio.eprintln("Warning: $warning") }
     std.sys.Stdio.write_out(flow_text(found.flow))?
     0
