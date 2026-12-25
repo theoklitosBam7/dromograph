@@ -43,24 +43,24 @@ test "an explanation names the wait for a runner" {
     ] }
     let t = traced(f.clone())
     let s = study(t)
-    assert reason(t, s, s.spans[1]) == "needed a #1, then waited 303 for a runner"
+    assert reason(t, s, s.spans[1]) == "needed a #1, then waited 303 ticks for a runner"
     assert s.finish == 525 && s.floor == 222
     f.tasks[1].history = [Recorded { wait: 900, run: 0, passed: false }]
     let lost = traced(move f)
     let l = study(lost)
-    assert reason(lost, l, l.spans[1]) == "needed a #1, then got no runner in 900"
+    assert reason(lost, l, l.spans[1]) == "needed a #1, then got no runner in 900 ticks"
 }
 
 test "a wait names the limit that was full and the attempt that freed it" {
     let two = Flow { seed: 0, workers: 1, capacity: 9, budget: 9, cancel: 0, tasks: [job("a", 3), job("b", 2)] }
     let t = traced(two.clone())
     let s = study(t)
-    assert reason(t, s, s.spans[1]) == "waited 3 for a worker, freed by a #1"
+    assert reason(t, s, s.spans[1]) == "waited 3 ticks for a worker, freed by a #1"
     two.workers = 2
     two.capacity = 1
     let narrow = traced(move two)
     let n = study(narrow)
-    assert reason(narrow, n, n.spans[1]) == "waited 3 for units, freed by a #1"
+    assert reason(narrow, n, n.spans[1]) == "waited 3 ticks for units, freed by a #1"
     assert n.finish == 5 && n.floor == 3
 }
 
@@ -84,5 +84,5 @@ test "an exhausted budget leaves nothing on the clock" {
     let t = traced(Flow { seed: 0, workers: 1, capacity: 1, budget: 0, cancel: 0, tasks: [job("a", 3)] })
     let s = study(t)
     assert s.chain.is_empty() && s.finish == 0 && !s.passed
-    assert explanation(t, s).contains("Stopped at t+0 with tasks unfinished")
+    assert explanation(t, s).contains("simulated try 0, failed after 0 ticks\nNothing ran")
 }

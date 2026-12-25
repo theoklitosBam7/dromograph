@@ -1,13 +1,13 @@
 {
   "total_count": 8,
   "jobs": [
-    {"id":101,"name":"changes","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:00Z","started_at":"2026-01-05T12:00:03Z","completed_at":"2026-01-05T12:00:10Z"},
-    {"id":102,"name":"Lint","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:00Z","started_at":"2026-01-05T12:00:04Z","completed_at":"2026-01-05T12:01:10Z"},
-    {"id":103,"name":"docs","conclusion":"skipped","run_attempt":1,"created_at":"2026-01-05T12:00:10Z","started_at":"2026-01-05T12:00:10Z","completed_at":"2026-01-05T12:00:10Z"},
-    {"id":104,"name":"Test on windows-latest","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:11Z","started_at":"2026-01-05T12:00:20Z","completed_at":"2026-01-05T12:05:10Z"},
-    {"id":105,"name":"Test on ubuntu-latest","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:11Z","started_at":"2026-01-05T12:00:14Z","completed_at":"2026-01-05T12:02:14Z"},
-    {"id":106,"name":"build","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:10Z","started_at":"2026-01-05T12:00:13Z","completed_at":"2026-01-05T12:02:13Z"},
-    {"id":107,"name":"Browser tests","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:02:14Z","started_at":"2026-01-05T12:02:20Z","completed_at":"2026-01-05T12:05:40Z"},
-    {"id":108,"name":"publish / upload","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:05:41Z","started_at":"2026-01-05T12:05:45Z","completed_at":"2026-01-05T12:06:15Z"}
+    {"id":101,"run_id":1001,"html_url":"https://github.com/octo-org/shop/actions/runs/1001/job/101","workflow_name":"CI","head_branch":"feature/search","name":"changes","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:00Z","started_at":"2026-01-05T12:00:03Z","completed_at":"2026-01-05T12:00:10Z"},
+    {"id":102,"run_id":1001,"html_url":"https://github.com/octo-org/shop/actions/runs/1001/job/102","workflow_name":"CI","head_branch":"feature/search","name":"Lint","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:00Z","started_at":"2026-01-05T12:00:04Z","completed_at":"2026-01-05T12:01:10Z"},
+    {"id":103,"run_id":1001,"html_url":"https://github.com/octo-org/shop/actions/runs/1001/job/103","workflow_name":"CI","head_branch":"feature/search","name":"docs","conclusion":"skipped","run_attempt":1,"created_at":"2026-01-05T12:00:10Z","started_at":"2026-01-05T12:00:10Z","completed_at":"2026-01-05T12:00:10Z"},
+    {"id":104,"run_id":1001,"html_url":"https://github.com/octo-org/shop/actions/runs/1001/job/104","workflow_name":"CI","head_branch":"feature/search","name":"Test on windows-latest","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:11Z","started_at":"2026-01-05T12:00:20Z","completed_at":"2026-01-05T12:05:10Z"},
+    {"id":105,"run_id":1001,"html_url":"https://github.com/octo-org/shop/actions/runs/1001/job/105","workflow_name":"CI","head_branch":"feature/search","name":"Test on ubuntu-latest","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:11Z","started_at":"2026-01-05T12:00:14Z","completed_at":"2026-01-05T12:02:14Z"},
+    {"id":106,"run_id":1001,"html_url":"https://github.com/octo-org/shop/actions/runs/1001/job/106","workflow_name":"CI","head_branch":"feature/search","name":"build","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:00:10Z","started_at":"2026-01-05T12:00:13Z","completed_at":"2026-01-05T12:02:13Z"},
+    {"id":107,"run_id":1001,"html_url":"https://github.com/octo-org/shop/actions/runs/1001/job/107","workflow_name":"CI","head_branch":"feature/search","name":"Browser tests","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:02:14Z","started_at":"2026-01-05T12:02:20Z","completed_at":"2026-01-05T12:05:40Z"},
+    {"id":108,"run_id":1001,"html_url":"https://github.com/octo-org/shop/actions/runs/1001/job/108","workflow_name":"CI","head_branch":"feature/search","name":"publish / upload","conclusion":"success","run_attempt":1,"created_at":"2026-01-05T12:05:41Z","started_at":"2026-01-05T12:05:45Z","completed_at":"2026-01-05T12:06:15Z"}
   ]
 }

@@ -1,37 +1,88 @@
 namespace dromograph
 
 priv const USAGE: str = """
-    dromograph: simulate a workflow, see why it ran that way, and try changes
+    dromograph: see why a workflow took so long, how often it passes, and what a change does
 
-      run FLOW [TRACE]    simulate and print the events; save a trace to a new file
-      explain RUN         show which attempts decided the finish time, and why
-      fates RUN           estimate the pass rate on every useful pool size
-      tui RUN...          open the terminal viewer
+    Start with a finished GitHub Actions run. The README shows how to save the two files:
+
+      dromograph actions ci.yml jobs.json > flow.json
+      dromograph gui flow.json
+
+    Or open an example:
+
+      dromograph gui examples/release.json
+
+    Commands:
+
       gui RUN...          open the macOS viewer
-      replay TRACE        check a saved trace and print its events
-      diagram RUN         write a sequence diagram as SVG to stdout
+      tui RUN...          open the terminal viewer
+      explain RUN         show what decided the finish time, and why
+      tries RUN           simulate 1000 tries for each pool size and show how often they pass
       actions WORKFLOW JOBS [HISTORY...]
                           print a workflow file made from a finished GitHub Actions run;
                           job lists of more runs add recorded waits and failures
+      run FLOW [TRACE]    simulate and print the events; save a trace to a new file
+      replay TRACE        check a saved trace and print its events
+      diagram RUN         write a sequence diagram as SVG to stdout
       mcp                 serve the tools over stdio
       pi FILE | codex FILE
                           list event categories from a sanitized session
 
-    RUN is a saved trace or a workflow file. All workers are simulated.
+    RUN is a saved trace or a workflow file. Everything is simulated and offline.
 
     """
 
-// A workflow file is simulated. A trace must replay exactly.
-priv fn open_run(raw: str) -> Result<Trace, str> needs { std.tasks.Tasks } fails { std.json.Bad } {
-    if (try std.json.decode<Trace>(raw)) is .Ok(saved) {
-        if !replay_ok(saved) { return .Err("The trace does not replay") }
-        return .Ok(saved.clone())
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Refusal { message: "Cannot read ${clean(path)}. Check that the file exists and that you can open it." }
+        std.Malformed { .. } => fail Refusal { message: "${clean(path)} is not a text file." }
     }
-    let flow = std.json.decode<Flow>(raw)?
+}
+
+// Say what the file looks like and what to do with it.
+priv fn wrong_file(path: str, raw: str, problem: std.json.Bad) -> str {
+    let name = clean(path)
+    if path.ends_with(".yml") || path.ends_with(".yaml") {
+        return "$name is a YAML file. To simulate a GitHub Actions workflow, first run: dromograph actions $name JOBS > flow.json"
+    }
+    if (try std.json.decode<Listing>(raw)) is .Ok(_) {
+        return "$name is a GitHub job list. To simulate it, first run: dromograph actions WORKFLOW $name > flow.json"
+    }
+    let place = problem.location(std.bytes.of_str(raw))
+    let field = if problem.path() is .Some(at) { "field ${shorten(clean(at), 100)}, " } else { "" }
+    "$name is not a workflow file or a saved trace. Line ${place.line}: ${field}expected ${problem.expected}."
+}
+
+priv fn read_flow(path: str, raw: str) -> Trace needs { std.tasks.Tasks } fails { Refusal } {
+    let flow = match move (try std.json.decode<Flow>(raw)) {
+        .Ok(found) => found
+        .Err(problem) => fail Refusal { message: wrong_file(path, raw, problem) }
+    }
     let problem = validate(flow)
-    if problem != "" { return .Err("Invalid workflow: $problem") }
+    if problem != "" { fail Refusal { message: "${clean(path)}: Invalid workflow: $problem" } }
     let events = simulate(flow, VERSION)
-    .Ok(Trace { version: VERSION, flow: move flow, events: move events })
+    Trace { version: VERSION, flow: move flow, events: move events }
+}
+
+priv fn read_trace(path: str, raw: str) -> Trace needs { std.tasks.Tasks } fails { Refusal } {
+    let saved = match move (try std.json.decode<Trace>(raw)) {
+        .Ok(found) => found
+        .Err(problem) => fail Refusal { message: wrong_file(path, raw, problem) }
+    }
+    if !replay_ok(saved) { fail Refusal { message: "${clean(path)}: The trace does not replay" } }
+    move saved
+}
+
+// A workflow file is simulated. A trace must replay exactly.
+priv fn open_run(path: str) -> Trace needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
+    let raw = read_file(path)?
+    if raw.contains("\"events\"") { return read_trace(path, raw)? }
+    read_flow(path, raw)?
+}
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    clean(parts[parts.len() - 1])
 }
 
 priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
@@ -39,50 +90,47 @@ priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, ui.WindowHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if a.len() == 1 && a[0] == "mcp" { return serve() }
+priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, ui.WindowHost } fails { std.sys.IoError, std.json.Bad, Refusal } {
+    if a.len() == 1 {
+        if a[0] == "mcp" { return serve() }
+        if a[0] == "help" || a[0] == "--help" || a[0] == "-h" {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        }
+        if std.sys.Fs.exists(a[0])? {
+            let name = clean(a[0])
+            return refuse("Say what to do with $name. For example: dromograph explain $name")
+        }
+    }
     if a.len() >= 3 && a[0] == "actions" {
         let history: Vec<str> = []
-        for i in 3..a.len() { history.push(std.sys.Fs.read_text(a[i])?) }
-        return actions(std.sys.Fs.read_text(a[1])?, std.sys.Fs.read_text(a[2])?, history)?
+        for i in 3..a.len() { history.push(read_file(a[i])?) }
+        return actions(read_file(a[1])?, read_file(a[2])?, history)?
     }
     let viewer = a.len() > 1 && (a[0] == "tui" || a[0] == "gui")
     if a.len() < 2 || (!viewer && a.len() > (if a[0] == "run" { 3 } else { 2 })) { return refuse(USAGE) }
     if viewer {
         let runs: Vec<Trace> = []
+        let files: Vec<str> = []
         for i in 1..a.len() {
-            match move open_run(std.sys.Fs.read_text(a[i])?)? {
-                .Ok(t) => runs.push(move t)
-                .Err(problem) => return refuse("${a[i]}: $problem")
-            }
+            runs.push(open_run(a[i])?)
+            files.push(file_name(a[i]))
         }
-        let s = Viewer.open(move runs)
+        let s = Viewer.open(move runs, files)
         if a[0] == "gui" { return desktop(move s) }
         return dashboard(mut s)
     }
-    let raw = std.sys.Fs.read_text(a[1])?
     match a[0] {
-        "pi" | "codex" => std.sys.Stdio.write_out(inspect(a[0], raw)?)?
+        "pi" | "codex" => std.sys.Stdio.write_out(inspect(a[0], read_file(a[1])?)?)?
         "run" => {
-            let flow = std.json.decode<Flow>(raw)?
-            let problem = validate(flow)
-            if problem != "" { return refuse("Invalid workflow: $problem") }
-            let events = simulate(flow, VERSION)
-            let t = Trace { version: VERSION, flow: move flow, events: move events }
+            let t = read_flow(a[1], read_file(a[1])?)?
             if a.len() == 3 && !publish(a[2], t)? {
                 return refuse("Cannot publish trace. Choose a new writable path (existing, busy or unsupported destination).")
             }
             print_events(t)?
         }
-        "replay" => {
-            let saved = std.json.decode<Trace>(raw)?
-            if !replay_ok(saved) { return refuse("The trace does not replay") }
-            print_events(saved)?
-        }
-        "explain" | "fates" | "diagram" => match move open_run(raw)? {
-            .Ok(t) => return report(a[0], t)?
-            .Err(problem) => return refuse(problem)
-        }
+        "replay" => print_events(read_trace(a[1], read_file(a[1])?)?)?
+        "explain" | "tries" | "diagram" => return report(a[0], open_run(a[1])?, file_name(a[1]))?
         _ => return refuse(USAGE)
     }
     0
@@ -101,16 +149,27 @@ priv fn print_events(t: Trace) needs { std.sys.Stdio } fails { std.sys.IoError }
     for i in 0..t.events.len() { std.sys.Stdio.write_out("${line(t, i)}\n")? }
 }
 
-priv fn report(kind: str, t: Trace) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+// What the report is about, before any numbers.
+priv fn print_title(t: Trace, file: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let from = origin(t.flow)
+    std.sys.Stdio.write_out("${title(t.flow, file)}\n${if from.is_empty() { "" } else { "$from\n" }}\n")?
+}
+
+priv fn report(kind: str, t: Trace, file: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     if kind == "explain" {
-        std.sys.Stdio.write_out(explanation(t, study(t)))?
+        let now = odds(t.flow, tries(t.flow, t.version))
+        print_title(t, file)?
+        std.sys.Stdio.write_out("${pass_sentence(now)} ${finish_sentence(t.flow, now)}".trim())?
+        if t.version == 1 { std.sys.Stdio.write_out("\nThis old trace has correlated failures, so that rate can mislead.")? }
+        std.sys.Stdio.write_out("\n${explanation(t, study(t))}")?
         return 0
     }
-    if kind == "fates" {
+    if kind == "tries" {
         let began = std.sys.Clock.now()
         let map = atlas(t.flow, t.version)
         let took = std.sys.Clock.now() - began
-        std.sys.Stdio.write_out(fates_report(t, map, fates(t.flow, t.version)))?
+        print_title(t, file)?
+        std.sys.Stdio.write_out(tries_report(t, map, tries(t.flow, t.version)))?
         std.sys.Stdio.eprintln("Simulated in ${took / 1000000} ms of real time")
         return 0
     }
@@ -126,8 +185,8 @@ priv fn report(kind: str, t: Trace) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, ui.WindowHost } {
         cli(std.os.args()) catch {
+            Refusal { message } => refuse(message)
             std.json.Bad { .. } => refuse("Invalid JSON or missing fields")
-            std.Malformed { .. } => refuse("Invalid text encoding")
             std.sys.IoError { .. } => refuse("File or terminal I/O error")
         }
     }

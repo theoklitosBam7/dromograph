@@ -10,7 +10,7 @@ pub struct Trace { version: u64, flow: Flow, events: Vec<Event> }
 
 pub fn line(t: Trace, i: u64) -> str {
     let e = t.events[i]
-    "t+${e.tick}   ${t.flow.tasks[e.task].id} #${e.attempt}   ${e.state}    workers ${e.active}   units ${e.units}   cost ${e.spent}"
+    "${at_time(t.flow, e.tick)}   ${t.flow.tasks[e.task].id} #${e.attempt}   ${e.state}    workers ${e.active}   units ${e.units}   cost ${e.spent}"
 }
 
 pub fn replay_ok(t: Trace) -> bool needs { std.tasks.Tasks } {

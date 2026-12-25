@@ -16,9 +16,16 @@ pub struct Job {
     @std.Json(omit_empty) history: Vec<Recorded> = []
 }
 
+/// The GitHub Actions run that a flow was imported from. One tick is then one second.
+/// `branch` can be empty, and `date` is the day on which the run started.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Source { repository: str, workflow: str, run: u64, branch: str, date: str }
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Flow {
+    @std.Json(omit_empty) source: Option<Source> = .None
     seed: u64, workers: u64, capacity: u64, budget: u64, cancel: u64,
     tasks: Vec<Job>
 }
@@ -32,6 +39,9 @@ pub struct Event {
 
 /// The longest task name, in characters. Matrix jobs in CI have long names.
 pub const ID_MAX: u64 = 100
+
+/// The longest text in a source, in characters.
+pub const SOURCE_MAX: u64 = 200
 
 /// The most recorded attempts a task can have.
 pub const HISTORY_MAX: u64 = 200
@@ -64,7 +74,16 @@ pub fn dependencies(f: Flow) -> Vec<Vec<u64>> {
     move all
 }
 
+priv fn printable(text: str) -> bool {
+    for c in text.chars() { if c < 32 || c > 126 { return false } }
+    text.len() <= SOURCE_MAX
+}
+
 pub fn validate(f: Flow) -> str {
+    if f.source is .Some(from) {
+        if !printable(from.repository) || !printable(from.workflow) || !printable(from.branch) || !printable(from.date) { return "invalid source" }
+        if from.repository.is_empty() || from.workflow.is_empty() { return "invalid source" }
+    }
     let n = f.tasks.len()
     if n == 0 || n > 128 || f.workers == 0 || f.capacity == 0 { return "invalid limits" }
     for i in 0..n {
@@ -103,3 +122,49 @@ pub fn validate(f: Flow) -> str {
 }
 
 pub fn has_history(f: Flow) -> bool { f.tasks.any({ j => !j.history.is_empty() }) }
+
+/// Whether units, costs and the budget say nothing about this flow, as after an import.
+pub fn only_time(f: Flow) -> bool {
+    f.source.is_some() && f.capacity >= f.tasks.len() && !f.tasks.any({ j => j.units != 1 || j.cost != 1 })
+}
+
+/// What the flow describes: its repository and workflow, or else the name of its file.
+pub fn title(f: Flow, file: str) -> str {
+    let .Some(from) = f.source else { return file.clone() }
+    "${from.repository} · ${from.workflow}"
+}
+
+/// Which run the flow came from, or an empty string.
+pub fn origin(f: Flow) -> str {
+    let .Some(from) = f.source else { return "" }
+    let branch = if from.branch.is_empty() { "" } else { ", branch ${from.branch}" }
+    "Based on run ${from.run}${if has_history(f) { " and its history" } else { "" }}, ${from.date}$branch"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A point in time: "14:54" after an import, else "t+894".
+pub fn at_time(f: Flow, tick: u64) -> str { if f.source.is_some() { clock(tick) } else { "t+$tick" } }
+
+pub fn clock(seconds: u64) -> str {
+    let minutes = seconds / 60
+    if minutes < 60 { return "$minutes:${two(seconds % 60)}" }
+    "${minutes / 60}:${two(minutes % 60)}:${two(seconds % 60)}"
+}
+
+/// A length of time in words: "14 min 54 s" after an import, else "894 ticks".
+pub fn duration(f: Flow, ticks: u64) -> str {
+    if f.source.is_none() { return if ticks == 1 { "1 tick" } else { "$ticks ticks" } }
+    if ticks < 60 { return "$ticks s" }
+    let parts: Vec<str> = []
+    if ticks >= 3600 { parts.push("${ticks / 3600} h") }
+    if ticks / 60 % 60 > 0 { parts.push("${ticks / 60 % 60} min") }
+    if ticks % 60 > 0 { parts.push("${ticks % 60} s") }
+    std.text.join(parts, " ")
+}
+
+/// A length of time in at most five characters for up to 99 hours, for table cells.
+pub fn cell_time(f: Flow, ticks: u64) -> str {
+    if f.source.is_none() { return "$ticks" }
+    if ticks < 3600 { clock(ticks) } else { "${ticks / 3600}h${two(ticks / 60 % 60)}" }
+}

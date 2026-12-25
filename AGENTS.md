@@ -16,7 +16,7 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 
 **Replay.** A saved trace replays only if `simulate` returns identical events for its version. A change to event order, event fields or the failure draw therefore needs a new `VERSION`, with every older version still replayable. `tests/v1-trace.json` and `tests/v2-trace.json` were saved by the programs of those versions, so never regenerate them. Read [workflow semantics](README.md#workflow-semantics) before changing `model.blood`, `engine.blood` or `trace.blood`.
 
-**Fates.** Pass rates are estimates from seeds 0 to 999, so present them as estimates. Failures must stay independent across tasks and attempts. All pool sizes use the same seeds, which keeps comparisons between sizes fair.
+**Tries.** Pass rates are estimates from seeds 0 to 999, so present them as estimates. Failures must stay independent across tasks and attempts. All pool sizes use the same seeds, which keeps comparisons between sizes fair.
 
 **Deciding chain.** The chain from `study` accounts for every tick from zero to the finish, and each attempt starts when the one before it ends. The wait for a runner is part of an attempt, from `start` to `launch`. Any other new reason to wait in the scheduler needs a matching `Cause` in `insight.blood`.
 
@@ -30,6 +30,7 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 
 - **Workflow or trace fields:** `protocol.blood` holds hand-written JSON schemas. Update them with the structs in `model.blood` and `trace.blood`.
 - **Viewers:** put state, wording and colors in `viewer.blood`, and only layout in `terminal.blood` and `desktop.blood`. Give each terminal color a matching shape or word, because `NO_COLOR` removes the color.
+- **Words on screen:** the reader is new to Dromograph. Say "try" where the code says `seed`, and put the title, origin and pass rate first in both viewers, `explain` and `tries`. Write every time with `at_time`, `duration` or `cell_time` from `model.blood`, which give clock times for a flow with a `source` and ticks for any other. Show units, costs and the budget only when `only_time` is false.
 - **Desktop chart:** draw with `paint_rect` and `paint_text`. `v.canvas` drops everything past 256 strokes, and a 128-task run needs more.
 - **Writing files:** all trace writes go through `publish.blood`, which refuses existing paths and aliases. Read the [trace output policy](README.md#trace-output-policy) before changing it.
 - **MCP tools:** accept bounded inline data only, with no paths or file access. The limits are in [MCP tools](README.md#mcp-tools).

@@ -169,8 +169,8 @@ pub fn reason(t: Trace, all: Study, s: Span) -> str {
     let why = start_reason(t, all, s)
     let waited = s.launch - s.start
     if waited == 0 { return why }
-    if s.launch < s.end { return "$why, then waited $waited for a runner" }
-    "$why, then got no runner in $waited"
+    if s.launch < s.end { return "$why, then waited ${duration(t.flow, waited)} for a runner" }
+    "$why, then got no runner in ${duration(t.flow, waited)}"
 }
 
 priv fn start_reason(t: Trace, all: Study, s: Span) -> str {
@@ -181,26 +181,55 @@ priv fn start_reason(t: Trace, all: Study, s: Span) -> str {
         .Nothing => "started at once"
         .Dependency => "needed $name"
         .Retry => "retried after $name ${ending_name(all.spans[before].ending)}"
-        .Workers => "waited $waited for a worker, freed by $name"
-        .Capacity => "waited $waited for units, freed by $name"
+        .Workers => "waited ${duration(t.flow, waited)} for a worker, freed by $name"
+        .Capacity => "waited ${duration(t.flow, waited)} for units, freed by $name"
     }
 }
 
 pub fn headline(t: Trace, s: Study) -> str {
-    if s.passed { return "Every task passed by t+${s.finish}" }
+    if s.passed { return "Every task passed by ${at_time(t.flow, s.finish)}" }
     let last = t.events[t.events.len() - 1]
-    if last.state == "cancelled" { return "Cancelled at t+${s.finish}" }
-    "Stopped at t+${s.finish} with tasks unfinished"
+    if last.state == "cancelled" { return "Cancelled at ${at_time(t.flow, s.finish)}" }
+    "Stopped at ${at_time(t.flow, s.finish)} with tasks unfinished"
+}
+
+/// Which simulated try this is, and how it ended.
+pub fn shown_try(t: Trace, s: Study) -> str {
+    let took = duration(t.flow, s.finish)
+    let how = if s.passed { "passed in $took" }
+        else if t.events[t.events.len() - 1].state == "cancelled" { "cancelled after $took" }
+        else { "failed after $took" }
+    "simulated try ${t.flow.seed}, $how"
+}
+
+/// The longest attempt among those that decided the finish time.
+pub fn slowest_step(t: Trace, s: Study) -> str {
+    if s.chain.is_empty() { return "Nothing ran" }
+    let best = s.chain[0]
+    for i in s.chain {
+        if s.spans[i].end - s.spans[i].start > s.spans[best].end - s.spans[best].start { best = i }
+    }
+    let one = s.spans[best]
+    let name = shorten(t.flow.tasks[one.task].id, 40)
+    let waited = one.launch - one.start
+    let ran = one.end - one.launch
+    if ran == 0 { return "Slowest step: $name got no runner in ${duration(t.flow, waited)}" }
+    if waited > ran { return "Slowest step: $name waited ${duration(t.flow, waited)} for a runner" }
+    "Slowest step: $name took ${duration(t.flow, ran)}"
+}
+
+/// How fast a try can be at best, and what this one cost unless costs say nothing.
+pub fn best_case(t: Trace, s: Study) -> str {
+    let fastest = "Shortest possible time ${duration(t.flow, s.floor)}"
+    if only_time(t.flow) { return fastest }
+    "$fastest   cost ${s.spent}, of which ${s.wasted} on failed attempts"
 }
 
 pub fn explanation(t: Trace, s: Study) -> str {
-    let result = "${headline(t, s)}\n"
-    let shortest = if has_history(t.flow) { ", with the shortest recorded pass of each job" } else { "" }
-    result.push("The longest dependency path needs ${s.floor} ticks without failures or waiting$shortest.\n")
-    result.push("Attempts that did not pass cost ${s.wasted} of the ${s.spent} spent.\n\nWhat decided the finish time:\n")
+    let result = "Shown: ${shown_try(t, s)}\n${slowest_step(t, s)}\n${best_case(t, s)}\n\nWhat decided the finish time:\n"
     for i in s.chain {
         let one = s.spans[i]
-        result.push("  t+${one.start} to t+${one.end}   ${attempt_name(t, one)}   ${ending_name(one.ending)}   ${reason(t, s, one)}\n")
+        result.push("  ${at_time(t.flow, one.start)} to ${at_time(t.flow, one.end)}   ${attempt_name(t, one)}   ${ending_name(one.ending)}   ${reason(t, s, one)}\n")
     }
     move result
 }

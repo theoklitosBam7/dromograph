@@ -14,7 +14,8 @@ pub struct Import { flow: Flow, warnings: Vec<str>, table: str }
 @derive(std.Json)
 priv struct Record {
     id: u64, name: str, conclusion: Option<str>, run_attempt: u64, created_at: str,
-    started_at: Option<str>, completed_at: Option<str>, runner_name: Option<str>
+    started_at: Option<str>, completed_at: Option<str>, runner_name: Option<str>,
+    run_id: Option<u64>, html_url: Option<str>, workflow_name: Option<str>, head_branch: Option<str>
 }
 
 @derive(std.Json)
@@ -425,6 +426,21 @@ priv const TABLE_HEAD: str = """
 
     """
 
+/// The repository, workflow and run, if the job list names them.
+priv fn source_of(run: Listing) -> Option<Source> {
+    let first = run.jobs[0]
+    let .Some(id) = first.run_id else { return .None }
+    // https://github.com/OWNER/REPOSITORY/actions/runs/...
+    let parts = (first.html_url ?? "").split("/")
+    if parts.len() < 6 || parts[5] != "actions" { return .None }
+    let workflow = clean(first.workflow_name ?? "")
+    if workflow.is_empty() { return .None }
+    let opened = first.created_at.clone()
+    for job in run.jobs { if job.created_at < opened { opened = job.created_at.clone() } }
+    .Some(Source { repository: shorten(clean("${parts[3]}/${parts[4]}"), SOURCE_MAX), workflow: shorten(workflow, SOURCE_MAX), run: id,
+        branch: shorten(clean(first.head_branch ?? ""), SOURCE_MAX), date: opened[0..10].clone() })
+}
+
 /// Make a flow from one run. `history` holds the job lists of more runs. With at
 /// least one, each task gets the recorded attempts of the job with its name.
 pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import fails { Refusal } {
@@ -522,7 +538,8 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
     if !few.is_empty() { warnings.push("These jobs have fewer than $FEW recorded attempts to repeat, so their rates are uncertain: ${listed(few)}") }
     if !cut.is_empty() { warnings.push("Only the newest $HISTORY_MAX recorded attempts are used for: ${listed(cut)}") }
 
-    let flow = Flow { seed: 0, workers: tasks.len(), capacity: tasks.len(), budget: 1000000000, cancel: 0, tasks: move tasks }
+    let source = source_of(read_listing(listing, "The second file")?)
+    let flow = Flow { source: move source, seed: 0, workers: tasks.len(), capacity: tasks.len(), budget: 1000000000, cancel: 0, tasks: move tasks }
     let problem = validate(flow)
     if problem != "" { fail Refusal { message: "The run does not make a valid workflow: $problem" } }
     Import { flow: move flow, warnings: move warnings, table: if table.is_empty() { table } else { "$TABLE_HEAD$table" } }
@@ -533,5 +550,6 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
 pub fn flow_text(f: Flow) -> str {
     let rows: Vec<str> = []
     for j in f.tasks { rows.push("    ${std.json.encode(j).replace(",\"history\":[", ",\n      \"history\":[")}") }
-    "{\n  \"seed\": ${f.seed}, \"workers\": ${f.workers}, \"capacity\": ${f.capacity}, \"budget\": ${f.budget}, \"cancel\": ${f.cancel},\n  \"tasks\": [\n${std.text.join(rows, ",\n")}\n  ]\n}\n"
+    let source = if f.source is .Some(from) { "  \"source\": ${std.json.encode(from)},\n" } else { "" }
+    "{\n$source  \"seed\": ${f.seed}, \"workers\": ${f.workers}, \"capacity\": ${f.capacity}, \"budget\": ${f.budget}, \"cancel\": ${f.cancel},\n  \"tasks\": [\n${std.text.join(rows, ",\n")}\n  ]\n}\n"
 }

@@ -17,19 +17,19 @@ test "failures are independent across tasks and attempts" {
         let three = Flow { seed: 0, workers: 3, capacity: 3, budget: 9, cancel: 0, tasks: [
             Job { fail_pct: 30, ..job("a", 1) }, Job { fail_pct: 30, ..job("b", 1) }, Job { fail_pct: 30, ..job("c", 1) }
         ] }
-        assert near(odds(three, fates(three, VERSION)).passed, 343)
-        assert odds(three, fates(three, 1)).passed == 560
+        assert near(odds(three, tries(three, VERSION)).passed, 343)
+        assert odds(three, tries(three, 1)).passed == 560
         // One retry at 55%: 1 - 0.55 squared is 69.75%.
-        assert near(odds(flaky(), fates(flaky(), VERSION)).passed, 698)
+        assert near(odds(flaky(), tries(flaky(), VERSION)).passed, 698)
     }
 }
 
 test "version 1 odds match draws worked out by hand" {
     provide { std.tasks.Tasks.Deterministic } {
         let f = flaky()
-        let all = fates(f, 1)
+        let all = tries(f, 1)
         // Job 1 draws seed + 7, then seed + 48, and fails below 55.
-        for seed in 0..FATES {
+        for seed in 0..TRIES {
             assert all[seed].passed == !((seed + 7) % 100 < 55 && (seed + 48) % 100 < 55)
         }
         let o = odds(f, all)
@@ -63,7 +63,7 @@ test "limits near the integer maximum do not overflow" {
             Job { cost: half, ..job("a", 1, half) }, Job { cost: half - 1, ..job("b", 1, half) }
         ] }
         let a = atlas(f, VERSION)
-        assert a.cells[a.best].passed == FATES
+        assert a.cells[a.best].passed == TRIES
         assert a.cells[a.best].mean_cost == std.u64.MAX
     }
 }

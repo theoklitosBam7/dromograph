@@ -12,6 +12,7 @@ priv const GUTTER_MAX: f32 = 240.0
 priv const LETTER: f32 = 7.0
 priv const STATUS: f32 = 84.0
 priv const WAVES: f32 = 104.0
+priv const WAVE: f32 = 40.0
 priv const RAIL: f32 = 316.0
 priv const MARGIN: f32 = 24.0
 // The window has no title bar of its own, so leave room for its buttons.
@@ -21,8 +22,11 @@ priv const LANE_MAX: f32 = 34.0
 
 priv fn Plot.x(p: Plot, tick: f32) -> f32 { p.left + p.width * tick / p.scale.to_f32() }
 
+// Units have their own wave, unless they say nothing.
+priv fn waves(s: Viewer) -> f32 { if only_time(s.readings[s.selected].trace.flow) { WAVES - WAVE } else { WAVES } }
+
 priv fn plot_for(s: Viewer, width: f32, height: f32) -> Plot {
-    let room = std.num.max(height - WAVES - 12.0, LANE_MIN)
+    let room = std.num.max(height - waves(s) - 12.0, LANE_MIN)
     let n = s.readings[s.selected].trace.flow.tasks.len()
     let fits: u64 = 1
     while (fits + 1).to_f32() * LANE_MIN <= room && fits < n { fits += 1 }
@@ -31,7 +35,7 @@ priv fn plot_for(s: Viewer, width: f32, height: f32) -> Plot {
     let longest: u64 = 0
     for j in s.readings[s.selected].trace.flow.tasks { longest = std.num.max(longest, j.id.len()) }
     let left = std.num.clamp(longest.to_f32() * LETTER + 12.0, GUTTER, GUTTER_MAX)
-    Plot { left, width: std.num.max(width - left - STATUS, 40.0), scale: horizon(s), lanes: WAVES, row, first, last }
+    Plot { left, width: std.num.max(width - left - STATUS, 40.0), scale: horizon(s), lanes: waves(s), row, first, last }
 }
 
 priv fn mark(mut v: ui.View<Nav>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0) {
@@ -43,8 +47,14 @@ priv fn note(mut v: ui.View<Nav>, text: str, x: f32, y: f32, w: f32, ink: ui.Col
         font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, align) })
 }
 
-// The distance between ruled ticks: 1, 2 or 5 times a power of ten.
-priv fn ruling(scale: u64) -> u64 {
+// The distance between ruled ticks: 1, 2 or 5 times a power of ten, or whole
+// minutes and hours on a clock.
+priv fn ruling(scale: u64, timed: bool) -> u64 {
+    if timed {
+        for step in [10u64, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 43200] {
+            if scale / step <= 10 { return step }
+        }
+    }
     let step: u64 = 1
     loop {
         if scale / step <= 12 { return step }
@@ -123,16 +133,16 @@ priv fn draw_paper(s: Viewer, mut v: ui.View<Nav>, width: f32, height: f32) {
     let head = p.x(v.spring("stylus", now_tick(s).to_f32(), ui.motion.SWIFT))
     v.stack("paper", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
         let bottom = p.lanes + p.row * (p.last - p.first).to_f32()
-        let step = ruling(p.scale)
+        let step = ruling(p.scale, r.trace.flow.source.is_some())
         for i in 0..=p.scale / step {
             let x = p.x((i * step).to_f32())
             mark(mut v, x, 18.0, 1.0, bottom - 18.0, color(RULE, 0.7))
-            note(mut v, "${i * step}", x - 20.0, 0.0, 40.0, color(ASH), .Center)
+            note(mut v, cell_time(r.trace.flow, i * step), x - 20.0, 0.0, 40.0, color(ASH), .Center)
         }
         let all = levels(r.trace)
         let e = r.trace.events[s.cursor]
         draw_wave(mut v, p, all, "workers", e.active, r.trace.flow.workers, 20.0, true)
-        draw_wave(mut v, p, all, "units", e.units, r.trace.flow.capacity, 60.0, false)
+        if !only_time(r.trace.flow) { draw_wave(mut v, p, all, "units", e.units, r.trace.flow.capacity, 20.0 + WAVE, false) }
         draw_lanes(s, mut v, p)
         mark(mut v, head - 1.0, 18.0, 2.0, bottom - 18.0, color(VEIN))
         mark(mut v, head - 4.0, 14.0, 8.0, 8.0, color(VEIN), 4.0)
@@ -164,12 +174,12 @@ priv fn draw_seeds(s: Viewer, mut v: ui.View<Nav>) {
                 for column in 0..20 {
                     let seed = row * 20 + column
                     let here = r.trace.flow.seed == seed
-                    let passed = r.fates[seed].passed
+                    let passed = r.tries[seed].passed
                     let fill = if passed { color(BONE, 0.30) } else { color(ARTERY) }
                     let look = v.style(ui.Style { bg: .Some(if here { color(VEIN) } else { fill }), hover_bg: .Some(color(VEIN, 0.7)), radius: 2.0 })
                     v.rect("seed$column", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: look })
                     v.on_click(.Seed { seed })
-                    v.describe(0, "Seed $seed ${if passed { "passes" } else { "fails" }}")
+                    v.describe(0, "Try $seed ${if passed { "passes" } else { "fails" }}")
                 }
             }
         }
@@ -181,19 +191,20 @@ priv fn draw_map(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
     let f = s.readings[s.selected].trace.flow
     let columns = a.workers.len()
     let by_passes = passes_differ(a)
-    v.text("pools", if by_passes { "Pass rate % by pool size" } else { "Finish tick at p95 by pool size" }, looks.title)
-    v.text("axes", "workers across, units down", looks.quiet)
+    let bare = only_time(f)
+    v.text("pools", if by_passes { "Pass rate % by pool size" } else { "Time in which 95% of passes finish" }, looks.title)
+    v.text("axes", if bare { "by number of workers" } else { "workers across, units down" }, looks.quiet)
     let small = v.style(ui.Style { color: .Some(color(ASH)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right) })
     let across = v.style(ui.Style { color: .Some(color(ASH)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center) })
-    let cell = std.num.min((RAIL - 52.0) / columns.to_f32() - 2.0, 46.0)
+    let cell = std.num.min((RAIL - (if bare { 0.0 } else { 52.0 })) / columns.to_f32() - 2.0, 46.0)
     v.col("map", ui.Box { gap: 2.0 }) { mut v =>
         v.row("workers", ui.Box { gap: 2.0 }) { mut v =>
-            v.text_box("corner", "", .Fixed(40.0), .Hug, small)
+            if !bare { v.text_box("corner", "", .Fixed(40.0), .Hug, small) }
             for w in a.workers { v.text_box("w$w", "$w", .Fixed(cell), .Hug, across) }
         }
         for row in 0..a.capacities.len() {
             v.row_ix(row, ui.Box { gap: 2.0, align: .Center }) { mut v =>
-                v.text_box("units", "${a.capacities[row]}", .Fixed(40.0), .Hug, small)
+                if !bare { v.text_box("units", "${a.capacities[row]}", .Fixed(40.0), .Hug, small) }
                 for column in 0..columns {
                     let at = row * columns + column
                     let o = a.cells[at]
@@ -207,7 +218,7 @@ priv fn draw_map(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
                         font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center)
                         radius: 2.0, pad: ui.Insets.zero()
                     })
-                    v.button_box("c$column", if by_passes { "${o.passed * 100 / FATES}" } else { "${o.p95}" }, .Fixed(cell), .Fixed(20.0), look, .Pool { workers: o.workers, capacity: o.capacity })
+                    v.button_box("c$column", if by_passes { "${o.passed * 100 / TRIES}" } else { cell_time(f, o.p95) }, .Fixed(cell), .Fixed(20.0), look, .Pool { workers: o.workers, capacity: o.capacity })
                 }
             }
         }
@@ -218,15 +229,15 @@ priv fn draw_rail(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
     let r = s.readings[s.selected]
     let f = r.trace.flow
     v.col("rail", ui.Box { w: .Fixed(RAIL), gap: 7.0 }) { mut v =>
-        v.text("change", "Change the pool", looks.title)
+        v.text("change", "Try a change", looks.title)
         stepper(mut v, looks, "workers", "${f.workers}", .FewerWorkers, .MoreWorkers)
-        stepper(mut v, looks, "units", "${f.capacity}", .FewerUnits, .MoreUnits)
-        stepper(mut v, looks, "seed", "${f.seed}", .PreviousSeed, .NextSeed)
+        if !only_time(f) { stepper(mut v, looks, "units", "${f.capacity}", .FewerUnits, .MoreUnits) }
+        stepper(mut v, looks, "try", "${f.seed}", .PreviousSeed, .NextSeed)
         v.spacer("s1", .Fill, .Fixed(8.0))
-        v.text("fates", "Fates of seeds 0 to 99", looks.title)
-        v.text("fatesum", fate_summary(s), looks.quiet)
+        v.text("tries", "Simulated tries 0 to 99", looks.title)
+        v.text("legend", "Red tries fail. Click one to open it.", looks.quiet)
         draw_seeds(s, mut v)
-        if next_failure(s).is_some() { v.button_styled("failure", "Show the next failure", looks.key, .NextFailure) }
+        if next_failure(s).is_some() { v.button_styled("failure", "Show the next failing try", looks.key, .NextFailure) }
         v.spacer("s2", .Fill, .Fixed(8.0))
         draw_map(s, mut v, looks)
     }
@@ -245,10 +256,13 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
         key: v.style(ui.Style { bg: .Some(color(SMOKE)), hover_bg: .Some(color(RULE)), color: .Some(color(BONE)), radius: 4.0,
             font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0) })
     }
-    let verdict = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(color(if r.study.passed { BONE } else { ARTERY })) })
+    let verdict = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(color(BONE)) })
+    let failed = v.style(ui.Style { font: mono, color: .Some(color(ARTERY)) })
+    let from = origin(r.trace.flow)
+    let finish = finish_line(s)
     let width = v.width() - 2.0 * MARGIN - RAIL - 32.0
-    let room = std.num.max(v.height() - TOP - MARGIN - 272.0, 160.0)
-    let paper = std.num.min(room, WAVES + 12.0 + LANE_MAX * r.trace.flow.tasks.len().to_f32())
+    let room = std.num.max(v.height() - TOP - MARGIN - 330.0, 160.0)
+    let paper = std.num.min(room, waves(s) + 12.0 + LANE_MAX * r.trace.flow.tasks.len().to_f32())
     v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
         v.key(.Left, ui.Mods {}, .Back)
         v.key(.Right, ui.Mods {}, .Next)
@@ -257,11 +271,14 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
         v.key(.Space, ui.Mods {}, .Play)
         v.row("columns", ui.Box { h: .Fill, gap: 32.0 }) { mut v =>
             v.col("main", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
-                v.text("run", "Dromograph   ${heading(s)}", looks.quiet)
-                v.text("title", headline(r.trace, r.study), verdict)
+                v.text("run", heading(s), looks.title)
+                if !from.is_empty() { v.text("origin", from, looks.quiet) }
+                v.text("title", pass_headline(s), verdict)
                 v.describe_heading()
-                v.text("cost", "Longest dependency path ${r.study.floor} ticks   cost ${r.study.spent}   ${r.study.wasted} on attempts that did not pass", looks.quiet)
-                v.text("changes", if r.base.is_some() { changes(s) } else { " " }, looks.vein)
+                if !finish.is_empty() { v.text("finish", finish, looks.quiet) }
+                v.text("shown", "${showing(s)}   event ${s.cursor + 1}/${r.trace.events.len()}", if r.study.passed { looks.body } else { failed })
+                v.text("slowest", slowest_step(r.trace, r.study), looks.body)
+                if r.base.is_some() { v.text("changes", changes(s), looks.vein) } else { v.text("best", best_case(r.trace, r.study), looks.quiet) }
                 draw_paper(s, mut v, width, paper)
                 v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
                     v.button_styled("play", if s.playing { "Pause" } else { "Play" }, looks.key, .Play)
@@ -270,7 +287,7 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
                     v.button_styled("next", "Next", looks.key, .Next)
                     v.button_styled("last", "End", looks.key, .Last)
                     if r.base.is_some() { v.button_styled("reset", "Undo changes", looks.key, .Reset) }
-                    if s.readings.len() > 1 { v.button_styled("switch", "Switch run", looks.key, .Switch) }
+                    if s.readings.len() > 1 { v.button_styled("switch", "Next file", looks.key, .Switch) }
                 }
                 v.text("event", event_line(s), looks.title)
                 v.text("diagnosis", diagnosis(s), looks.body)

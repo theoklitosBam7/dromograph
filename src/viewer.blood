@@ -1,8 +1,9 @@
 namespace dromograph
 
 /// One run ready to view: the verified trace and everything derived from it.
-/// `base` is set on a what-if and names the run it started from.
-pub struct Reading { trace: Trace, study: Study, fates: Vec<Fate>, base: Option<u64> }
+/// `base` is set on a what-if and names the run it started from. `file` is the name of
+/// the opened file.
+pub struct Reading { file: str, trace: Trace, study: Study, tries: Vec<Try>, base: Option<u64> }
 
 /// `readings` holds the opened runs and at most one what-if, which is always last.
 /// Opened runs never change.
@@ -12,7 +13,7 @@ pub struct Viewer {
     cursor: u64 = 0
     atlas: Option<Atlas> = .None
     atlas_run: u64 = 0
-    show_fates: bool = false
+    show_tries: bool = false
     playing: bool = false
     beat: u64 = 0
     due_ns: u64 = 0
@@ -23,18 +24,19 @@ pub enum Nav {
     Back, Next, First, Last, Switch, Play, Beat { of: u64 }, Seek { tick: u64 },
     MoreWorkers, FewerWorkers, MoreUnits, FewerUnits,
     NextSeed, PreviousSeed, NextFailure, Seed { seed: u64 }, Pool { workers: u64, capacity: u64 },
-    Reset, Fates
+    Reset, Tries
 }
 
-priv fn read(move t: Trace, base: Option<u64>) -> Reading needs { std.tasks.Tasks } {
+priv fn read(file: str, move t: Trace, base: Option<u64>) -> Reading needs { std.tasks.Tasks } {
     let found = study(t)
-    let all = fates(t.flow, t.version)
-    Reading { trace: move t, study: move found, fates: move all, base }
+    let all = tries(t.flow, t.version)
+    Reading { file: file.clone(), trace: move t, study: move found, tries: move all, base }
 }
 
-pub fn Viewer.open(move runs: Vec<Trace>) -> Viewer needs { std.tasks.Tasks } {
+/// `files` names the file of each run.
+pub fn Viewer.open(move runs: Vec<Trace>, files: Vec<str>) -> Viewer needs { std.tasks.Tasks } {
     let readings: Vec<Reading> = []
-    for t in move runs { readings.push(read(move t, .None)) }
+    for t in move runs { readings.push(read(files[readings.len()], move t, .None)) }
     let s = Viewer { readings: move readings }
     s.cursor = last_event(s)
     move s
@@ -71,7 +73,8 @@ priv fn try_flow(mut s: Viewer, move f: Flow) needs { std.tasks.Tasks } {
         // Keep the draw of the opened run, so that only the change can alter the result.
         let version = s.readings[base].trace.version
         let events = simulate(f, version)
-        s.readings.push(read(Trace { version, flow: move f, events: move events }, .Some(base)))
+        let file = s.readings[base].file.clone()
+        s.readings.push(read(file, Trace { version, flow: move f, events: move events }, .Some(base)))
         s.selected = s.readings.len() - 1
     }
     if at_end { s.cursor = last_event(s) } else { seek(mut s, tick) }
@@ -100,9 +103,9 @@ priv fn next_capacity(s: Viewer, now: u64, up: bool) -> u64 {
 
 pub fn next_failure(s: Viewer) -> Option<u64> {
     let r = s.readings[s.selected]
-    for step in 1..=FATES {
-        let seed = (r.trace.flow.seed % FATES + step) % FATES
-        if !r.fates[seed].passed { return .Some(seed) }
+    for step in 1..=TRIES {
+        let seed = (r.trace.flow.seed % TRIES + step) % TRIES
+        if !r.tries[seed].passed { return .Some(seed) }
     }
     .None
 }
@@ -133,9 +136,9 @@ pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
             if s.cursor == last { s.playing = false }
             return
         }
-        .Fates => {
-            s.show_fates = !s.show_fates
-            if s.show_fates { ensure_atlas(mut s) }
+        .Tries => {
+            s.show_tries = !s.show_tries
+            if s.show_tries { ensure_atlas(mut s) }
             return
         }
         .Reset => try_flow(mut s, s.readings[base_run(s)].trace.flow.clone())
@@ -146,8 +149,8 @@ pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
             f.capacity = next_capacity(s, f.capacity, msg is .MoreUnits)
             try_flow(mut s, move f)
         }
-        .NextSeed => { f.seed = (f.seed % FATES + 1) % FATES; try_flow(mut s, move f) }
-        .PreviousSeed => { f.seed = (f.seed % FATES + FATES - 1) % FATES; try_flow(mut s, move f) }
+        .NextSeed => { f.seed = (f.seed % TRIES + 1) % TRIES; try_flow(mut s, move f) }
+        .PreviousSeed => { f.seed = (f.seed % TRIES + TRIES - 1) % TRIES; try_flow(mut s, move f) }
         .Seed { seed } => { f.seed = seed; try_flow(mut s, move f) }
         .Pool { workers, capacity } => { f.workers = workers; f.capacity = capacity; try_flow(mut s, move f) }
         .NextFailure => {
@@ -249,31 +252,53 @@ pub fn levels(t: Trace) -> Vec<Level> {
     move result
 }
 
+/// What is open: the repository and workflow, or the file name.
 pub fn heading(s: Viewer) -> str {
     let r = s.readings[s.selected]
+    title(r.trace.flow, r.file)
+}
+
+/// Which simulated try is on screen, and how it ended.
+pub fn showing(s: Viewer) -> str {
+    let r = s.readings[s.selected]
     let opened = s.readings.len() - (if s.readings[s.readings.len() - 1].base.is_some() { 1 } else { 0 })
-    let name = if r.base is .Some(b) { "What-if on run ${b + 1}" } else { "Run ${s.selected + 1}/$opened" }
-    "$name   seed ${r.trace.flow.seed}   event ${s.cursor + 1}/${r.trace.events.len()}   simulated"
+    let place = if opened > 1 { "   file ${base_run(s) + 1} of $opened" } else { "" }
+    "${if r.base.is_some() { "What-if" } else { "Shown" }}: ${shown_try(r.trace, r.study)}$place"
 }
 
 pub fn event_line(s: Viewer, name_width: u64 = ID_MAX) -> str {
     let t = s.readings[s.selected].trace
     let e = t.events[s.cursor]
-    "t+${e.tick}   ${shorten(t.flow.tasks[e.task].id, name_width)} #${e.attempt}   ${e.state}"
+    "${at_time(t.flow, e.tick)}   ${shorten(t.flow.tasks[e.task].id, name_width)} #${e.attempt}   ${e.state}"
 }
 
 pub fn details(s: Viewer) -> Vec<str> {
     let t = s.readings[s.selected].trace
+    let f = t.flow
     let e = t.events[s.cursor]
-    let j = t.flow.tasks[e.task]
+    let j = f.tasks[e.task]
     let passes: u64 = 0
     for past in j.history { if past.passed { passes += 1 } }
+    let work = if j.history.is_empty() { "takes ${duration(f, j.ticks)}   fails ${j.fail_pct}% of the time" }
+        else { "repeats one of ${j.history.len()} recorded attempts, $passes passed" }
+    if j.timeout < TICKS_MAX || !only_time(f) { work.push("   timeout ${duration(f, j.timeout)}") }
+    if j.retries > 0 || !only_time(f) { work.push("   retries ${j.retries}") }
+    if only_time(f) { return [move work] }
     [
-        "workers ${e.active}   units ${e.units}   spent ${e.spent}",
-        if j.history.is_empty() { "duration ${j.ticks}   timeout ${j.timeout}   retries ${j.retries}   failure ${j.fail_pct}%" }
-        else { "recorded attempts ${j.history.len()}   passed $passes   timeout ${j.timeout}   retries ${j.retries}" },
-        "per attempt   units ${j.units}   cost ${j.cost}"
+        move work,
+        "each attempt uses ${j.units} unit${if j.units == 1 { "" } else { "s" }} and costs ${j.cost}",
+        "now: workers ${e.active}   units ${e.units}   spent ${e.spent} of ${f.budget}"
     ]
+}
+
+/// The attempt behind the event at the cursor, once it has a worker.
+priv fn span_at(s: Viewer) -> Option<u64> {
+    let r = s.readings[s.selected]
+    let e = r.trace.events[s.cursor]
+    for i in 0..r.study.spans.len() {
+        if r.study.spans[i].task == e.task && r.study.spans[i].attempt == e.attempt { return .Some(i) }
+    }
+    .None
 }
 
 /// Why the event at the cursor happened.
@@ -284,20 +309,18 @@ pub fn diagnosis(s: Viewer) -> str {
     let j = t.flow.tasks[e.task]
     match e.state {
         "start" | "wait" => {
-            for one in r.study.spans {
-                if one.task == e.task && one.attempt == e.attempt { return "Start: ${reason(t, r.study, one)}" }
-            }
-            "Start"
+            let .Some(i) = span_at(s) else { return "Start" }
+            "Start: ${reason(t, r.study, r.study.spans[i])}"
         }
         "failure" => {
             if j.history.is_empty() {
                 return "Injected failure: draw ${sample(t.version, t.flow.seed, e.task, j.id, e.attempt)} below threshold ${j.fail_pct}"
             }
             let past = plan(j, t.flow.seed, e.attempt)
-            if past.run == 0 { "No runner came in ${past.wait} ticks, as in a recorded attempt" }
-            else { "Failed after ${past.run} ticks, as in a recorded attempt" }
+            if past.run == 0 { "No runner came in ${duration(t.flow, past.wait)}, as in a recorded attempt" }
+            else { "Failed after ${duration(t.flow, past.run)}, as in a recorded attempt" }
         }
-        "timeout" => "Deadline exceeded: ${plan(j, t.flow.seed, e.attempt).run} ticks needed, ${j.timeout} allowed"
+        "timeout" => "Deadline exceeded: needed ${duration(t.flow, plan(j, t.flow.seed, e.attempt).run)}, allowed ${duration(t.flow, j.timeout)}"
         "budget" => "Budget exhausted: ${t.flow.budget - e.spent} remaining"
         "blocked" => {
             for k in 0..s.cursor {
@@ -311,13 +334,19 @@ pub fn diagnosis(s: Viewer) -> str {
             }
             "Dependency failed"
         }
-        "cancelled" => "Workflow cancelled at tick ${e.tick}"
+        "cancelled" => "Workflow cancelled at ${at_time(t.flow, e.tick)}"
         "retry" => "Attempt ${e.attempt + 1} queued"
-        _ => "Budget remaining ${t.flow.budget - e.spent} of ${t.flow.budget}"
+        _ => {
+            let .Some(i) = span_at(s) else { return "Passed" }
+            let one = r.study.spans[i]
+            let ran = "Passed after running for ${duration(t.flow, one.end - one.launch)}"
+            if one.launch == one.start { return ran }
+            "$ran, and waiting ${duration(t.flow, one.launch - one.start)} for a runner"
+        }
     }
 }
 
-/// The limits a what-if changed, or an empty string on an opened run.
+/// The limits and results a what-if changed, or an empty string on an opened run.
 pub fn changes(s: Viewer) -> str {
     let r = s.readings[s.selected]
     let .Some(b) = r.base else { return "" }
@@ -327,18 +356,23 @@ pub fn changes(s: Viewer) -> str {
     let parts: Vec<str> = []
     if was.workers != now.workers { parts.push("workers ${was.workers} to ${now.workers}") }
     if was.capacity != now.capacity { parts.push("units ${was.capacity} to ${now.capacity}") }
-    if was.seed != now.seed { parts.push("seed ${was.seed} to ${now.seed}") }
-    if old.study.finish != r.study.finish { parts.push("finish t+${old.study.finish} to t+${r.study.finish}") }
+    if was.seed != now.seed { parts.push("try ${was.seed} to ${now.seed}") }
+    if old.study.finish != r.study.finish { parts.push("finish ${at_time(was, old.study.finish)} to ${at_time(now, r.study.finish)}") }
     if old.study.spent != r.study.spent { parts.push("cost ${old.study.spent} to ${r.study.spent}") }
     std.text.join(parts, "   ")
 }
 
-pub fn fate_summary(s: Viewer) -> str {
+/// How often the flow passes with the current pool.
+pub fn pass_headline(s: Viewer) -> str {
     let r = s.readings[s.selected]
-    let o = odds(r.trace.flow, r.fates)
-    let source = if r.trace.version == 1 { "correlated v1 fates" } else { "$FATES fates" }
-    if o.passed == 0 { return "0.0% of $source pass" }
-    "${pass_rate(o)}% of $source pass   median t+${o.median}   p95 t+${o.p95}"
+    pass_sentence(odds(r.trace.flow, r.tries))
+}
+
+/// How long passing tries take. A version 1 trace gets a warning instead.
+pub fn finish_line(s: Viewer) -> str {
+    let r = s.readings[s.selected]
+    if r.trace.version == 1 { return "Old trace: this rate can be far off." }
+    finish_sentence(r.trace.flow, odds(r.trace.flow, r.tries))
 }
 
 /// The last eight deciding attempts, each with its ticks.
@@ -350,7 +384,7 @@ pub fn chain_text(s: Viewer) -> str {
     if hidden > 0 { parts.push("$hidden earlier") }
     for i in hidden..n {
         let one = r.study.spans[r.study.chain[i]]
-        parts.push("${shorten(r.trace.flow.tasks[one.task].id, 32)} #${one.attempt} (${one.end - one.start})")
+        parts.push("${shorten(r.trace.flow.tasks[one.task].id, 32)} #${one.attempt} (${cell_time(r.trace.flow, one.end - one.start)})")
     }
     std.text.join(parts, " > ")
 }

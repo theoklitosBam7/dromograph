@@ -1,12 +1,12 @@
 # Dromograph
 
-Dromograph simulates a workflow and answers three questions about it: why the run took this long, what changes if you resize the worker pool, and how often the plan succeeds. A workflow is a JSON file of tasks with dependencies, durations, costs and failure rates.
+Dromograph shows why a workflow took so long, how often it passes, and what changes with more or fewer workers. Give it a finished GitHub Actions run, or describe any workflow in a JSON file of tasks with dependencies, durations, costs and failure rates.
 
 Everything is simulated. Dromograph never runs a command, an agent or a network request for a workflow.
 
 It is written in [Blood](https://github.com/anomalyco/blood/tree/v0.0.23) and is also a showcase for the language. One executable holds the command line, a terminal viewer, a native macOS window and an MCP server. The name comes from an instrument that records blood circulation.
 
-## Try it on Apple Silicon
+## Install on Apple Silicon
 
 You need macOS 15 or later on Apple Silicon, Xcode Command Line Tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). The first `blood pkg fetch` needs internet access. The built program works offline. Python 3 is needed only for the smoke tests and the MCP example.
 
@@ -16,13 +16,52 @@ From the repository root:
 blood --version
 blood pkg fetch
 blood build
-./dromograph gui examples/release.json      # native window; close it to continue
-./dromograph tui examples/release.json      # terminal; press q to leave
-./dromograph explain examples/release.json
-./dromograph fates examples/release.json
+./dromograph --help
 ```
 
-`examples/release.json` is a release pipeline with a deadline at tick 40. It passes with its own seed, 27, but fails for about half of the 1,000 seeds that Dromograph tries. In either viewer, go to the next failing seed, which is 28, then raise the units from 6 to 8. That seed now passes at tick 38.
+## Start with a GitHub Actions run
+
+The repository has a workflow file and two job lists from an invented repository, `octo-org/shop`. Turn them into a file that Dromograph can simulate, then ask what decided the finish time:
+
+```sh
+FLOW=$(mktemp "${TMPDIR:-/tmp}/dromograph.XXXXXX")
+./dromograph actions examples/actions.yml examples/actions-jobs.json examples/actions-history.json > "$FLOW"
+./dromograph explain "$FLOW"
+```
+
+After a table of the recorded attempts and a warning, both on stderr, you see this:
+
+```text
+octo-org/shop · CI
+Based on run 1001 and its history, 2026-01-05, branch feature/search
+
+About 43% of simulated tries pass. Half of those finish within 6 min 13 s.
+Shown: simulated try 0, failed after 15 min 11 s
+Slowest step: build got no runner in 15 min 1 s
+Shortest possible time 5 min 57 s
+
+What decided the finish time:
+  0:00 to 0:10   changes #1   passed   started at once, then waited 3 s for a runner
+  0:10 to 15:11   build #1   failed   needed changes #1, then got no runner in 15 min 1 s
+```
+
+Read it from the top:
+
+- The first two lines name the repository, the workflow and the run.
+- The pass rate comes from 1,000 simulated tries. In each try, every job repeats one of its recorded attempts.
+- `Shown` is one of those tries. The slowest step and the list at the end describe only that try. `#1` is the first attempt of a job.
+- The shortest possible time is for the whole workflow: every job passes the first time, as fast as it ever did, and waits only for the jobs it needs.
+
+To see the same try as a chart, open the file in a viewer:
+
+```sh
+./dromograph gui "$FLOW"      # native window
+./dromograph tui "$FLOW"      # terminal; press q to leave
+```
+
+For your own repository, [save two files with `gh`](#github-actions-import).
+
+`examples/release.json` shows a workflow written by hand: a release pipeline with a deadline at tick 40. It passes on try 27, which it opens with, but only about half of all tries pass. In either viewer, go to the next failing try, which is 28, then raise the units from 6 to 8. That try now passes in 38 ticks.
 
 ## Commands
 
@@ -32,7 +71,7 @@ blood build
 | --- | --- |
 | `run FLOW [TRACE]` | Prints the events. With a second path, also saves a trace to that new file |
 | `explain RUN` | Prints the attempts that decided the finish time, and why each one started when it did |
-| `fates RUN` | Prints pass rates and finish times for each pool size it tries |
+| `tries RUN` | Simulates 1,000 tries for each pool size, and prints pass rates and finish times |
 | `tui RUN...` | Opens one or more runs in the terminal viewer |
 | `gui RUN...` | Opens one or more runs in the macOS window |
 | `replay TRACE` | Checks a trace and prints its events |
@@ -40,51 +79,54 @@ blood build
 | `actions WORKFLOW JOBS [HISTORY...]` | Prints a workflow file made from a finished [GitHub Actions run](#github-actions-import). Job lists of more runs add recorded waits and failures |
 | `mcp` | Serves the [MCP tools](#mcp-tools) on stdin and stdout |
 | `pi FILE`, `codex FILE` | Lists [event categories](#session-inspection) from a session file |
+| `help` | Prints the commands; `--help` and `-h` do the same |
 
 Exit status 0 means the command worked, even if the simulated workflow failed. Status 2 means bad usage, an unreadable or invalid file, a trace that does not replay, a GitHub Actions run that cannot be imported, or a diagram over its limits. `tui` returns 1 if its input or output is not a terminal, or if a terminal error stops it. `mcp` returns 1 if the server fails.
 
-Error messages go to stderr, so redirected output never contains them. `fates` also writes its elapsed time to stderr.
+Error messages go to stderr, so redirected output never contains them. They name the file, and where possible the command to run next. `tries` also writes its elapsed time to stderr.
 
 ## Viewing runs
 
-Both viewers draw one lane per task on the simulated clock:
+Both viewers open with the same lines as `explain`. A file that is not from GitHub Actions has no repository, so its file name is the title. Its times are in ticks, such as `t+34` for a point in time. An imported run uses hours, minutes and seconds.
 
-- A heavy line is an attempt that decided the finish time. The window joins these attempts into one trace from tick 0 to the end.
+Below that, the viewers draw one lane per task on the simulated clock:
+
+- A heavy line is an attempt that decided the finish time. The window joins these attempts into one line from the start to the end.
 - A thin line is an attempt that did not affect the finish time.
 - An amber dotted line is time a task was ready but had to wait for a worker, units or a [runner](#several-runs). It is heavier where a wait for a runner decided the finish time.
 - Red marks a failure, amber a timeout and blue a cancellation. The terminal also ends these attempts with `✗`, `!` and `/`, so it stays readable with `NO_COLOR`.
 - Attempts that start after the playhead are dimmed.
 
-Changing the workers, units or seed simulates the workflow again as a what-if, on the same time scale as the opened run. The opened run never changes, and a new what-if replaces the last one. What-ifs are not saved. To keep one, copy its numbers into the workflow file.
+Changing the workers, units or try simulates the workflow again as a what-if, on the same time scale as the opened run. The opened run never changes, and a new what-if replaces the last one. What-ifs are not saved. To keep one, copy its numbers into the workflow file.
 
 | Action | Terminal | Window |
 | --- | --- | --- |
 | Play or pause | `space` | Play, or space |
 | Step back or forward | `h` `l`, or left and right arrows | Previous and Next, or left and right arrows |
 | Go to the start or end | `g` `G` | Start and End, or the Home and End keys |
-| Go to any tick | | Click or drag on the chart |
+| Go to any time | | Click or drag on the chart |
 | Workers up or down | `w` `W` | + and − |
 | Units up or down | `c` `C` | + and − |
-| Seed up or down | `s` `S` | + and − |
-| Next failing seed | `n` | Show the next failure |
-| Fates and pool sizes | `f`, then click a seed or a size | Always shown; click a seed or a size |
+| Next or previous try | `s` `S` | + and − |
+| Next failing try | `n` | Show the next failing try |
+| All tries and pool sizes | `f`, then click a try or a size | Always shown; click a try or a size |
 | Undo the what-if | `0` | Undo changes |
-| Next run, including the what-if | `r` | Switch run |
+| Next file, including the what-if | `r` | Next file |
 | Quit | `q` | Close the window |
 
-Units move to the next capacity that `fates` tries, which can be more than one unit away.
+Units move to the next capacity in the pool size table, which can be more than one unit away. An imported run has no real units, costs or budget, so Dromograph hides them. They appear if you give a task other `units` or another `cost` in the file, or set `capacity` below the number of tasks.
 
 The terminal needs at least 80×24. If the tasks do not fit, the lanes follow the task at the cursor.
 
-## Fates
+## Tries and pool sizes
 
-A fate is the outcome of one seed. `fates` runs seeds 0 to 999 for each pool size it tries. The viewers draw the first 100 of these seeds, and their pass rates cover all 1,000.
+A try is one simulated run of the workflow. Its number is the `seed` in the workflow file, and the same number always gives the same result. The `tries` command runs tries 0 to 999 for each pool size. The viewers draw the first 100, and their pass rates cover all 1,000.
 
-It finds the most workers and units the workflow uses when neither is limited. It then tries up to eight evenly spaced values of each, plus the current ones. Small workflows get every size in that range. Larger ones get a sample, so a size between two rows can be better than the reported best.
+A pool size is a number of workers and units. The command finds the most workers and units the workflow uses when neither is limited. It then simulates up to eight evenly spaced values of each, plus the current ones. Small workflows get every size in that range. Larger ones get a sample, so a size between two rows can be better than the reported best.
 
-The best pool has the most passing fates, then the earliest p95 finish, then the fewest workers, then the fewest units. Finish times cover passing fates only, so compare them between sizes with similar pass counts.
+The best pool has the most passing tries, then the earliest time within which 95% of them finish, then the fewest workers, then the fewest units. Finish times cover passing tries only, so compare them between sizes with similar pass counts.
 
-A pass rate is an estimate. For 95 of every 100 workflows it is within about 3 points of the exact rate for the simulated model. For example, three tasks that each fail 30% of the time pass together 34.3% of the time, and Dromograph reports about 34%. Every pool size uses the same seeds, so a difference between two sizes comes from the pool and not from different draws.
+A pass rate is an estimate. For 95 of every 100 workflows it is within about 3 points of the exact rate for the simulated model. For example, three tasks that each fail 30% of the time pass together 34.3% of the time, and Dromograph reports about 34%. Every pool size uses the same tries, so a difference between two sizes comes from the pool and not from different draws.
 
 The model assumes that failures are independent. Real failures often have a shared cause, such as a network outage, so a real pass rate can differ even if every `fail_pct` is correct.
 
@@ -92,13 +134,7 @@ On a 10-core Apple Silicon Mac, the 40,000 simulations for `examples/release.jso
 
 ## GitHub Actions import
 
-`actions` turns one finished run into a workflow file with your real job times. Try it on the synthetic example:
-
-```sh
-FLOW=$(mktemp "${TMPDIR:-/tmp}/dromograph.XXXXXX")
-./dromograph actions examples/actions.yml examples/actions-jobs.json > "$FLOW"
-./dromograph explain "$FLOW"
-```
+`actions` turns one finished run into a workflow file with your real job times. The [first example](#start-with-a-github-actions-run) shows the result.
 
 For your own run, save its job list and the workflow file from the same commit. Run this in the repository, with your run ID and the path of your workflow file:
 
@@ -108,9 +144,12 @@ gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
 SHA=$(gh run view "$RUN_ID" --json headSha --jq .headSha)
 gh api "repos/{owner}/{repo}/contents/.github/workflows/ci.yml?ref=$SHA" -H "Accept: application/vnd.github.raw" > ci.yml
 dromograph actions ci.yml jobs.json > flow.json
+dromograph gui flow.json
 ```
 
 The shell replaces an existing file with each `>`. Dromograph itself makes no network request. The output from `gh run view --json jobs` does not work, because it leaves out the time when GitHub created each job.
+
+The result holds the names of the repository, workflow, branch and jobs, so check it before you share it.
 
 One tick is one second. Each job or matrix variant becomes a task, and `needs` becomes `deps`. A task lasts from the end of its last need to the end of the job, so it includes the wait for a runner. Workers and units start at the number of tasks, so nothing limits the run at first. Failure rates start at 0, because one run cannot show how often a job fails. For that, add [several runs](#several-runs).
 
@@ -125,13 +164,7 @@ The import accepts up to 100 jobs. Without changes, the simulated finish normall
 
 ### Several runs
 
-One finished run hides long waits for a runner and jobs that never got one. Give more job lists after the first one, and each simulated attempt repeats one recorded attempt of the job with the same name: its wait, its duration and its result. Try it on the synthetic example, which has one run and its rerun:
-
-```sh
-FLOW=$(mktemp "${TMPDIR:-/tmp}/dromograph.XXXXXX")
-./dromograph actions examples/actions.yml examples/actions-jobs.json examples/actions-history.json > "$FLOW"
-./dromograph fates "$FLOW"
-```
+One finished run hides long waits for a runner and jobs that never got one. Give more job lists after the first one, and each simulated attempt repeats one recorded attempt of the job with the same name: its wait, its duration and its result.
 
 For your own runs, `filter=all` includes the reruns:
 
@@ -169,11 +202,12 @@ A job holds its worker while it waits for a runner. To try a faster job, set its
 
 ## Workflow semantics
 
-[The demo](examples/demo.json) is a small complete workflow. Every field is required except `history`, unknown fields are rejected, and numbers are unsigned integers.
+[The demo](examples/demo.json) is a small complete workflow. Every field is required except `source` and `history`, unknown fields are rejected, and numbers are unsigned integers.
 
 | Workflow field | Meaning |
 | --- | --- |
-| `seed` | Selects the failure draws |
+| `source` | Optional. The GitHub Actions run behind the workflow: `repository`, `workflow`, `run`, `branch` and `date`. `actions` fills it in. With it, one tick is one second, and Dromograph shows times in hours, minutes and seconds |
+| `seed` | The number of the try; selects the failure draws and recorded attempts |
 | `workers` | Most attempts that can run at once; at least 1 |
 | `capacity` | Most units that running attempts can use together; at least 1 |
 | `budget` | Most that all attempts can cost together |
@@ -214,7 +248,7 @@ RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dromograph.XXXXXX")
 
 A trace holds the workflow and its events. Replay simulates the workflow again and compares every event. This detects changes, but it does not prove who wrote the file.
 
-New traces have version 3, which added recorded attempts and the `wait` event. Traces of versions 1 and 2 still replay and open, but cannot have a `history`. What-ifs on a version 1 trace keep its draw: (seed mod 100 + 7 × task position + 41 × earlier attempts) mod 100, with positions counted from 0. Those failures are correlated, so the pass rates of a version 1 trace can be far too high or too low. For independent failures, run `fates` on the workflow file.
+New traces have version 3, which added recorded attempts and the `wait` event. Traces of versions 1 and 2 still replay and open, but cannot have a `history`. What-ifs on a version 1 trace keep its draw: (seed mod 100 + 7 × task position + 41 × earlier attempts) mod 100, with positions counted from 0. Those failures are correlated, so the pass rates of a version 1 trace can be far too high or too low. For independent failures, run `tries` on the workflow file.
 
 Choose a new path each time, outside temporary storage if you want to keep the trace. Dromograph refuses any path that exists, including symlinks and other names for the input file. It writes the trace to a staging file that only you can read, then publishes it with a hard link, so readers never see a partial trace. The filesystem must support hard links.
 
@@ -236,7 +270,7 @@ Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keep
 | `validate` | A workflow | Whether the workflow is valid |
 | `simulate` | A workflow | The complete trace |
 | `explain` | A workflow | The attempts that decided the finish time, with reasons |
-| `forecast` | A workflow | Pass counts out of 1,000 and finish times for each pool size tried, the best size, and the first 20 seeds that fail now |
+| `forecast` | A workflow | Pass counts out of 1,000 and finish times for each pool size, the best size, and the seeds of the first 20 tries that fail now |
 | `replay` | A trace | Whether the trace replays |
 
 The workflow or trace object is the arguments object itself. Results contain `structuredContent` and the same data as JSON text.
@@ -290,12 +324,12 @@ The source is in `src/`, with the Blood tests beside it. The smoke tests are in 
 | File | Role |
 | --- | --- |
 | `main.blood` | Commands and exit status |
-| `model.blood` | Workflow and event types, and validation |
+| `model.blood` | Workflow and event types, validation, and how times are written |
 | `engine.blood` | The scheduler and the failure draw |
 | `trace.blood` | The trace format, its versions and replay |
 | `publish.blood` | Safe trace writes |
 | `insight.blood` | Attempts, waits and the chain that decided the finish time |
-| `fates.blood` | The sweep over seeds and pool sizes |
+| `tries.blood` | The sweep over tries and pool sizes |
 | `viewer.blood` | State, what-ifs, playback, wording and colors for both viewers |
 | `terminal.blood`, `desktop.blood` | Layout and input for each viewer |
 | `actions.blood` | The GitHub Actions import |
@@ -330,8 +364,9 @@ Build before the smoke tests, because they run the built program.
 | Exact probabilities | Pass rates within 4.5 points for three independent tasks and for one task with a retry |
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |
 | Threaded and inline sweeps | Identical results for one workflow |
-| Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout, also with waits for a runner |
-| Smoke tests | Saved traces of versions 1 and 2, the failure draw and the choice of recorded attempts against a separate Python version, trace files with six competing writers, MCP requests and limits, reports, SVG export, the import of synthetic GitHub Actions runs with every kind of recorded attempt, its warnings and refusals, errors on stderr with an empty stdout, and the terminal viewer when its pseudo-terminal closes |
+| Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout, also with waits for a runner and for an import with its repository name |
+| Time formats | Clock times and durations for an import, ticks for other workflows, and refusal of a `source` with control characters |
+| Smoke tests | Saved traces of versions 1 and 2, the failure draw and the choice of recorded attempts against a separate Python version, trace files with six competing writers, MCP requests and limits, reports, SVG export, the import of synthetic GitHub Actions runs with every kind of recorded attempt, its warnings and refusals, its repository name and what happens without one, errors on stderr with an empty stdout and the next command, `--help`, and the terminal viewer when its pseudo-terminal closes |
 
 These tests do not prove the scheduler correct for every workflow. The abstract model checks its own rules, not the scheduler code. No automated test sends input to the live window or to a real terminal.
 

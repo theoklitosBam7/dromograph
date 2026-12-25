@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory() as root:
     # Saved by the last program that wrote version 1. It must replay, but not as version 2.
     old = Path("tests/v1-trace.json")
     assert b"canary #1   failure" in cli("replay", old).stdout
-    assert b"version 1 trace are correlated" in cli("fates", old).stdout
+    assert b"version 1 trace are correlated" in cli("tries", old).stdout
     # Saved by the last program that wrote version 2.
     second = Path("tests/v2-trace.json")
     assert b"unit-tests #3   failure" in cli("replay", second).stdout
@@ -52,11 +52,15 @@ with tempfile.TemporaryDirectory() as root:
     invalid.write_text(json.dumps(dict(json.loads(demo), workers=0)))
     binary = Path(root, "binary")
     binary.write_bytes(b"\xff")
-    for args, reason in [((), b"RUN is a saved trace"), (("unknown", source), b"RUN is a saved trace"),
-                         (("run", root + "/missing"), b"File or terminal I/O error"),
-                         (("run", "README.md"), b"Invalid JSON"), (("run", binary), b"Invalid text encoding"),
+    for args, reason in [((), b"RUN is a saved trace"), ((source,), b"dromograph explain " + str(source).encode()),
+                         (("explain", "examples/actions-jobs.json"), b"dromograph actions WORKFLOW examples/actions-jobs.json"),
+                         (("gui", "examples/actions.yml"), b"dromograph actions examples/actions.yml JOBS"), (("unknown", source), b"RUN is a saved trace"),
+                         (("run", root + "/missing"), b"/missing. Check that the file exists"),
+                         (("run", "README.md"), b"README.md is not a workflow file or a saved trace. Line 1"), (("run", binary), b"is not a text file"),
                          (("run", invalid), b"Invalid workflow"), (("explain", invalid), b"Invalid workflow")]:
         assert refused(cli(*args), reason), args
+    helped = cli("--help")
+    assert helped.returncode == 0 and b"dromograph actions ci.yml jobs.json" in helped.stdout and helped.stderr == b""
     for stdin in (sp.DEVNULL, sp.PIPE):
         p = sp.run(["./dromograph", "tui", source], stdin=stdin, capture_output=True, timeout=10)
         assert p.returncode == 1 and p.stdout == b"" and b"tui needs a terminal" in p.stderr
@@ -139,7 +143,7 @@ def draw(seed, text):
 
 # The test job fails below 55 and has one retry. Nothing else can fail.
 doomed = [s for s in range(1000) if draw(s, "test#1") % 100 < 55 and draw(s, "test#2") % 100 < 55]
-assert odds["fates"] == 1000 and odds["current"]["passed"] == 1000 - len(doomed)
+assert odds["tries"] == 1000 and odds["current"]["passed"] == 1000 - len(doomed)
 assert odds["failing_seeds"] == doomed[:20]
 unlucky = [s for s in range(1000) if draw(s, "test#1") % 3 == 2 and draw(s, "test#2") % 3 == 2]
 repeated = r[14]["result"]["structuredContent"]
@@ -176,8 +180,8 @@ with tempfile.TemporaryDirectory() as root:
     bad.write_text(json.dumps(dict(trace,events=[])))
     # Viewers and reports open a workflow file directly, and refuse a tampered trace.
     assert b"retried after test #1 failed" in cli("explain","examples/demo.json").stdout
-    assert f"{100 - len(doomed) / 10:.1f}% pass".encode() in cli("fates","examples/demo.json").stdout
-    for command in ("replay","diagram","explain","fates","tui","gui"):
+    assert f"{100 - len(doomed) / 10:.1f}% pass".encode() in cli("tries","examples/demo.json").stdout
+    for command in ("replay","diagram","explain","tries","tui","gui"):
         assert refused(cli(command,bad), b"does not replay")
 
 workflow = Path("examples/actions.yml").read_text()
@@ -204,7 +208,17 @@ with tempfile.TemporaryDirectory() as root:
         "publish / upload": (["Browser tests", "Lint", "Test on ubuntu-latest", "Test on windows-latest"], 35)}
     saved = Path(root, "flow.json")
     saved.write_bytes(plain.stdout)
-    assert cli("explain", saved).stdout.startswith(b"Every task passed by t+375\n")
+    assert json.loads(plain.stdout)["source"] == {
+        "repository": "octo-org/shop", "workflow": "CI", "run": 1001, "branch": "feature/search", "date": "2026-01-05"}
+    explained = cli("explain", saved).stdout.decode()
+    assert explained.startswith("octo-org/shop · CI\nBased on run 1001, 2026-01-05, branch feature/search\n\nAll 1000 simulated tries pass.")
+    assert "passed in 6 min 15 s" in explained and "cost" not in explained
+    assert "octo-org/shop · CI" in cli("tries", saved).stdout.decode()
+    # Job lists without this data still import, with ticks and the file name.
+    bare = imported(jobs={j["name"]: {"html_url": None} for j in listing["jobs"]})
+    assert "source" not in json.loads(bare.stdout) and tasks(bare) == tasks(plain)
+    odd_source = json.loads(imported(jobs={"changes": {"workflow_name": "C\x1bI", "head_branch": None}}).stdout)["source"]
+    assert odd_source["workflow"] == "C?I" and odd_source["branch"] == ""
     aliased = workflow.replace("needs: changes", "needs: &first changes", 1).replace("needs: changes", "needs: *first")
     assert "*first" in aliased and imported(aliased).stdout == plain.stdout
 
@@ -259,7 +273,7 @@ with tempfile.TemporaryDirectory() as root:
     assert b"so they always fail in the simulation: Lint\n" in alone.stderr
     assert b"with their recorded time" not in alone.stderr
     saved.write_bytes(alone.stdout)
-    assert b" 0.0% pass" in cli("fates", saved).stdout
+    assert b" 0.0% pass" in cli("tries", saved).stdout
     # Jobs that may fail: Lint has only defects, and Windows failed once and then passed.
     def allowed(value):
         path = Path(root, "allowed.yml")

@@ -131,7 +131,7 @@ test "recorded attempts are used about equally often" {
     ] }
     let counts: Vec<u64> = [0, 0, 0]
     provide { std.tasks.Tasks.Deterministic } {
-        for one in fates(f, VERSION) { counts[if !one.passed { 2 } else { one.finish - 1 }] += 1 }
+        for one in tries(f, VERSION) { counts[if !one.passed { 2 } else { one.finish - 1 }] += 1 }
     }
     for n in counts { assert n > 288 && n < 379 }
 }
@@ -281,4 +281,31 @@ impl verify.Model<JoinState, u64> for JoinModel {
 test "abstract join interleavings and cancellation" {
     let graph = verify.spec<JoinModel, JoinState, u64>(JoinModel {}).explore(.{ name: "join", deadlock: false })
     assert graph.states_len() == 11
+}
+
+/// A flow as the GitHub Actions import writes it.
+priv fn sourced(move tasks: Vec<Job>) -> Flow {
+    let n = tasks.len()
+    Flow { source: .Some(Source { repository: "octo/app", workflow: "CI", run: 7, branch: "fix/login", date: "2026-01-05" }),
+        seed: 0, workers: n, capacity: n, budget: 1000000000, cancel: 0, tasks: move tasks }
+}
+
+test "imports read as clock times and other flows as ticks" {
+    let f = sourced([job("a", 1)])
+    assert at_time(f, 0) == "0:00" && at_time(f, 894) == "14:54" && at_time(f, 3605) == "1:00:05"
+    assert duration(f, 0) == "0 s" && duration(f, 59) == "59 s" && duration(f, 60) == "1 min" && duration(f, 894) == "14 min 54 s"
+    assert duration(f, 3600) == "1 h" && duration(f, 3661) == "1 h 1 min 1 s"
+    assert cell_time(f, 3599) == "59:59" && cell_time(f, 4500) == "1h15"
+    f.source = .None
+    assert at_time(f, 894) == "t+894" && duration(f, 1) == "1 tick" && duration(f, 60) == "60 ticks" && cell_time(f, 4500) == "4500"
+}
+
+test "a source names the run and cannot control a terminal" {
+    let f = sourced([job("a", 1)])
+    assert validate(f) == "" && title(f, "flow.json") == "octo/app · CI"
+    assert origin(f) == "Based on run 7, 2026-01-05, branch fix/login"
+    f.source = .Some(Source { repository: "octo/app", workflow: "CI\n", run: 7, branch: "", date: "" })
+    assert validate(f) == "invalid source"
+    f.source = .None
+    assert title(f, "flow.json") == "flow.json" && origin(f) == ""
 }

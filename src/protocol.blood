@@ -1,7 +1,7 @@
 namespace dromograph
 
 priv fn flow_schema() -> str {
-    r#"{"type":"object","properties":{"seed":{"type":"integer","minimum":0},"workers":{"type":"integer","minimum":0},"capacity":{"type":"integer","minimum":0},"budget":{"type":"integer","minimum":0},"cancel":{"type":"integer","minimum":0},"tasks":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"id":{"type":"string","maxLength":100},"deps":{"type":"array","items":{"type":"string"},"maxItems":32},"ticks":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"cost":{"type":"integer","minimum":0},"timeout":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0},"fail_pct":{"type":"integer","minimum":0},"history":{"type":"array","maxItems":200,"items":{"type":"object","properties":{"wait":{"type":"integer","minimum":0},"run":{"type":"integer","minimum":0},"passed":{"type":"boolean"}},"required":["wait","run","passed"],"additionalProperties":false}}},"required":["id","deps","ticks","units","cost","timeout","retries","fail_pct"],"additionalProperties":false}}},"required":["seed","workers","capacity","budget","cancel","tasks"],"additionalProperties":false}"#
+    r#"{"type":"object","properties":{"source":{"type":"object","properties":{"repository":{"type":"string","maxLength":200},"workflow":{"type":"string","maxLength":200},"run":{"type":"integer","minimum":0},"branch":{"type":"string","maxLength":200},"date":{"type":"string","maxLength":200}},"required":["repository","workflow","run","branch","date"],"additionalProperties":false},"seed":{"type":"integer","minimum":0},"workers":{"type":"integer","minimum":0},"capacity":{"type":"integer","minimum":0},"budget":{"type":"integer","minimum":0},"cancel":{"type":"integer","minimum":0},"tasks":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"id":{"type":"string","maxLength":100},"deps":{"type":"array","items":{"type":"string"},"maxItems":32},"ticks":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"cost":{"type":"integer","minimum":0},"timeout":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0},"fail_pct":{"type":"integer","minimum":0},"history":{"type":"array","maxItems":200,"items":{"type":"object","properties":{"wait":{"type":"integer","minimum":0},"run":{"type":"integer","minimum":0},"passed":{"type":"boolean"}},"required":["wait","run","passed"],"additionalProperties":false}}},"required":["id","deps","ticks","units","cost","timeout","retries","fail_pct"],"additionalProperties":false}}},"required":["seed","workers","capacity","budget","cancel","tasks"],"additionalProperties":false}"#
 }
 
 priv fn trace_schema() -> str {
@@ -19,9 +19,9 @@ priv struct Step { task: str, attempt: u64, start: u64, end: u64, ending: str, r
 priv struct Explanation { passed: bool, finish: u64, floor: u64, spent: u64, wasted: u64, summary: str, steps: Vec<Step> }
 
 /// Estimated odds, now and at every pool size worth trying. Each `passed` is a
-/// count out of `fates`.
+/// count out of `tries`.
 @derive(std.Json)
-priv struct Forecast { fates: u64, runs: u64, current: Odds, best: Odds, sizes: Vec<Odds>, failing_seeds: Vec<u64> }
+priv struct Forecast { tries: u64, runs: u64, current: Odds, best: Odds, sizes: Vec<Odds>, failing_seeds: Vec<u64> }
 
 priv fn explain(t: Trace) -> Explanation {
     let s = study(t)
@@ -37,8 +37,8 @@ priv fn explain(t: Trace) -> Explanation {
 
 priv fn forecast(f: Flow) -> Forecast needs { std.tasks.Tasks } {
     let map = atlas(f, VERSION)
-    let all = fates(f, VERSION)
-    Forecast { fates: FATES, runs: map.cells.len() * FATES, current: odds(f, all), best: map.cells[map.best],
+    let all = tries(f, VERSION)
+    Forecast { tries: TRIES, runs: map.cells.len() * TRIES, current: odds(f, all), best: map.cells[map.best],
         sizes: map.cells.clone(), failing_seeds: failing_seeds(all) }
 }
 

@@ -121,14 +121,16 @@ priv fn draw_chart(s: Viewer, mut v: tui.View<Nav>, width: u64, rows: u64) {
         v.span(wave(all, columns, scale, f.workers, true), pen(BONE))
         v.span(" ${now.active}/${f.workers}", pen(ASH))
     }
-    v.rich() { mut v =>
-        v.span(fit("units", gutter), pen(ASH))
-        v.span(wave(all, columns, scale, f.capacity, false), pen(BONE))
-        v.span(" ${now.units}/${f.capacity}", pen(ASH))
+    if !only_time(f) {
+        v.rich() { mut v =>
+            v.span(fit("units", gutter), pen(ASH))
+            v.span(wave(all, columns, scale, f.capacity, false), pen(BONE))
+            v.span(" ${now.units}/${f.capacity}", pen(ASH))
+        }
     }
     let head = std.num.min(now_tick(s) * columns / scale, columns - 1)
-    let label = "t+${now_tick(s)}"
-    let end = "t+$scale"
+    let label = at_time(f, now_tick(s))
+    let end = at_time(f, scale)
     let ruler = ""
     for _ in 0..std.num.min(head, columns.saturating_sub(label.len())) { ruler.push(" ") }
     ruler.push(label)
@@ -152,18 +154,18 @@ priv fn draw_chart(s: Viewer, mut v: tui.View<Nav>, width: u64, rows: u64) {
     }
 }
 
-priv fn draw_fates(s: Viewer, mut v: tui.View<Nav>) {
+priv fn draw_tries(s: Viewer, mut v: tui.View<Nav>) {
     let r = s.readings[s.selected]
     let f = r.trace.flow
     v.row(tui.Box { gap: 4 }) { mut v =>
         v.col() { mut v =>
-            v.text("Fates, seeds 0 to 99", inked(ASH))
+            v.text("Tries 0 to 99, ✗ fails", inked(ASH))
             for row in 0..10 {
                 v.row() { mut v =>
                     v.text(pad("${row * 10}", 2), inked(FAINT))
                     for column in 0..10 {
                         let seed = row * 10 + column
-                        let passed = r.fates[seed].passed
+                        let passed = r.tries[seed].passed
                         let here = f.seed == seed
                         v.text(if passed { " ━" } else { " ✗" }, tui.TextOptions {
                             foreground: tui.Color.hex(if here { VEIN } else if passed { ASH } else { ARTERY }), bold: here, reverse: here })
@@ -173,67 +175,92 @@ priv fn draw_fates(s: Viewer, mut v: tui.View<Nav>) {
             }
         }
         if s.atlas is .Some(a) {
-            let wide = v.width().to_u64() >= 60 + 10 * a.workers.len()
+            // The seeds and the gaps take 30 columns.
+            let wide = v.width().to_u64() >= 30 + pools_width(a, f, false) + pools_width(a, f, true)
             if wide || passes_differ(a) { draw_pools(a, f, false, mut v) }
             if wide || !passes_differ(a) { draw_pools(a, f, true, mut v) }
         }
     }
 }
 
+priv fn pool_value(f: Flow, o: Odds, finish: bool) -> str {
+    if !finish { "${o.passed * 100 / TRIES}" } else if o.passed == 0 { "-" } else { cell_time(f, o.p95) }
+}
+
+// Two columns more than the longest value, for a space and the star.
+priv fn pool_cell(a: Atlas, f: Flow, finish: bool) -> u64 {
+    let widest: u64 = 3
+    for o in a.cells { widest = std.num.max(widest, pool_value(f, o, finish).len()) }
+    widest + 2
+}
+
+priv fn pools_width(a: Atlas, f: Flow, finish: bool) -> u64 {
+    std.num.max(13 + pool_cell(a, f, finish) * a.workers.len(), 29)
+}
+
 priv fn draw_pools(a: Atlas, f: Flow, finish: bool, mut v: tui.View<Nav>) {
     let columns = a.workers.len()
+    let cell = pool_cell(a, f, finish)
+    let bare = only_time(f)
     v.col() { mut v =>
-        v.text(if finish { "Finish tick at p95" } else { "Pass rate % by pool size" }, inked(ASH))
+        v.text(if finish { "95% of passes finish within" } else { "Pass rate % by pool size" }, inked(ASH))
         v.row() { mut v =>
-            v.text("units\\workers", inked(FAINT))
-            for w in a.workers { v.text(pad("$w", 5), inked(ASH)) }
+            v.text(if bare { "workers      " } else { "units\\workers" }, inked(FAINT))
+            for w in a.workers { v.text(pad("$w ", cell), inked(ASH)) }
         }
         for row in 0..a.capacities.len() {
             v.row() { mut v =>
-                v.text(pad("${a.capacities[row]}", 13), inked(ASH))
+                v.text(pad(if bare { "" } else { "${a.capacities[row]}" }, 13), inked(ASH))
                 for column in 0..columns {
                     let at = row * columns + column
                     let o = a.cells[at]
                     let here = o.workers == f.workers && o.capacity == f.capacity
-                    let value = if !finish { "${o.passed * 100 / FATES}" } else if o.passed == 0 { "-" } else { "${o.p95}" }
-                    v.text(pad("$value${if at == a.best { "*" } else { " " }}", 5), tui.TextOptions {
+                    v.text(pad("${pool_value(f, o, finish)}${if at == a.best { "*" } else { " " }}", cell), tui.TextOptions {
                         foreground: tui.Color.hex(if here { VEIN } else { odds_color(o.passed) }), bold: at == a.best || here, reverse: here })
                     v.on_click(.Pool { workers: o.workers, capacity: o.capacity })
                 }
             }
         }
-        let best = a.cells[a.best]
-        v.text("* best: ${best.workers} workers, ${best.capacity} units", inked(BONE))
+        v.text("* best: ${pool_name(f, a.cells[a.best])}", inked(BONE))
     }
 }
 
 pub fn odds_color(passed: u64) -> u32 {
-    if passed >= FATES / 10 * 9 { BONE } else if passed >= FATES / 2 { ASH } else if passed > 0 { AMBER } else { ARTERY }
+    if passed >= TRIES / 10 * 9 { BONE } else if passed >= TRIES / 2 { ASH } else if passed > 0 { AMBER } else { ARTERY }
 }
 
 pub fn draw_terminal(s: Viewer, mut v: tui.View<Nav>) {
     let width = v.width().to_u64().saturating_sub(2)
     let height = v.height().to_u64()
     let r = s.readings[s.selected]
-    let limits = "workers ${r.trace.flow.workers}   units ${r.trace.flow.capacity}   seed ${r.trace.flow.seed}"
+    let f = r.trace.flow
+    let from = origin(f)
+    let units = if only_time(f) { "" } else { "   units ${f.capacity}" }
     v.col(tui.Box { padding: .x(1), background: tui.Color.hex(SOOT), width: .Fill, height: .Fill }) { mut v =>
         v.rich() { mut v =>
             v.span("DROMOGRAPH   ", pen(ARTERY, true))
-            v.span(heading(s), pen(ASH))
+            v.span(heading(s), pen(BONE, true))
+        }
+        if !from.is_empty() { v.text(from, inked(ASH)) }
+        v.rich() { mut v =>
+            v.span("${pass_headline(s)} ", pen(BONE, true))
+            v.span(finish_line(s), pen(ASH))
         }
         v.rich() { mut v =>
-            v.span(headline(r.trace, r.study), pen(if r.study.passed { BONE } else { ARTERY }, true))
-            v.span("   floor ${r.study.floor}   cost ${r.study.spent}   wasted ${r.study.wasted}", pen(ASH))
+            v.span(showing(s), pen(if r.study.passed { BONE } else { ARTERY }))
+            v.span("   event ${s.cursor + 1}/${r.trace.events.len()}", pen(ASH))
         }
-        v.text(if r.base.is_some() { changes(s) } else { " " }, inked(VEIN))
-        if s.show_fates {
-            draw_fates(s, mut v)
+        v.text(slowest_step(r.trace, r.study), inked(BONE))
+        v.text(if r.base.is_some() { changes(s) } else { best_case(r.trace, r.study) }, inked(if r.base.is_some() { VEIN } else { ASH }))
+        if s.show_tries {
+            draw_tries(s, mut v)
             v.text(" ")
-            v.text(limits, inked(BONE))
+            v.text("workers ${f.workers}$units   try ${f.seed}", inked(BONE))
         } else {
-            draw_chart(s, mut v, width, std.num.max(height.saturating_sub(19), 3))
+            // An import has one more line above the chart and three fewer around it.
+            draw_chart(s, mut v, width, std.num.max(height.saturating_sub(if only_time(f) { 17 } else if from.is_empty() { 19 } else { 20 }), 3))
             v.text(" ")
-            // Leave room for the tick, the attempt and the state.
+            // Leave room for the time, the attempt and the state.
             v.text_untrusted(event_line(s, std.num.max(width.saturating_sub(30), 32)), inked(BONE, true))
             v.text_untrusted(diagnosis(s), inked(BONE))
             for info in details(s) { v.text_untrusted(info, inked(ASH)) }
@@ -242,17 +269,16 @@ pub fn draw_terminal(s: Viewer, mut v: tui.View<Nav>) {
                 v.text_untrusted(chain_text(s), tui.TextOptions { foreground: tui.Color.hex(BONE), cut: .Left })
             }
         }
-        v.text(fate_summary(s), inked(ASH))
         v.text(" ")
-        v.text("space play   h/l step   g/G ends   r next run   f fates   q quit", inked(ASH))
-        v.text("w/W workers   c/C units   s/S seed   n next failing fate   0 undo", inked(ASH))
+        v.text("space play   h/l step   g/G ends   r next file   f all tries   q quit", inked(ASH))
+        v.text("w/W workers   ${if only_time(f) { "" } else { "c/C units   " }}s/S try   n next failing try   0 undo", inked(ASH))
     }
 }
 
 pub fn key_action(ev: terminal.Event) -> Option<Nav> {
     let keys: Vec<(u32, Nav)> = [
         ('h', .Back), (terminal.KEY_LEFT, .Back), ('l', .Next), (terminal.KEY_RIGHT, .Next),
-        ('g', .First), ('G', .Last), ('r', .Switch), (' ', .Play), ('f', .Fates),
+        ('g', .First), ('G', .Last), ('r', .Switch), (' ', .Play), ('f', .Tries),
         ('w', .MoreWorkers), ('W', .FewerWorkers), ('c', .MoreUnits), ('C', .FewerUnits),
         ('s', .NextSeed), ('S', .PreviousSeed), ('n', .NextFailure), ('0', .Reset)
     ]
@@ -287,7 +313,7 @@ pub fn dashboard(mut state: Viewer) -> u8 needs { std.sys.Stdio, std.tasks.Tasks
         })
     if status == 0 { return 0 }
     std.sys.Stdio.eprintln(if status == std.os.ENOTTY {
-        "tui needs a terminal for input and output. Use explain or fates for plain text."
+        "tui needs a terminal for input and output. Use explain or tries for plain text."
     } else { "The terminal viewer stopped after a terminal error (code $status)." })
     1
 }

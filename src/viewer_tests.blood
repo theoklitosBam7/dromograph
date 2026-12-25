@@ -2,7 +2,7 @@ namespace dromograph
 
 priv fn opened(move f: Flow) -> Viewer {
     let t = traced(move f)
-    provide { std.tasks.Tasks.Deterministic } { Viewer.open([move t]) }
+    provide { std.tasks.Tasks.Deterministic } { Viewer.open([move t], ["flow.json"]) }
 }
 
 // The scene reports commands by value.
@@ -42,11 +42,11 @@ test "a what-if on a version 1 trace keeps its failure draw" {
     provide { std.tasks.Tasks.Deterministic } {
         let f = flaky()
         let events = simulate(f, 1)
-        let s = Viewer.open([Trace { version: 1, flow: move f, events: move events }])
+        let s = Viewer.open([Trace { version: 1, flow: move f, events: move events }], ["old.json"])
         navigate(mut s, .NextFailure)
         // The version 1 draws first fail twice at seed 93.
         assert s.readings[1].trace.flow.seed == 93 && replay_ok(s.readings[1].trace)
-        assert fate_summary(s).contains("86.0% of correlated v1 fates")
+        assert pass_headline(s) == "About 86% of simulated tries pass." && finish_line(s) == "Old trace: this rate can be far off."
     }
 }
 
@@ -127,8 +127,8 @@ test "extreme values fit an 80 column terminal" {
     ] })
     go(mut s, .First)
     let text = screen(s, 80, 24)
-    for part in ["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "workers 1", "units 999999999", "spent 1234567890123456789",
-        "timeout 1000000", "retries 0", "failure 0%", "q quit", "next failing fate"] {
+    for part in ["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "workers 1", "uses 999999999 units", "spent 1234567890123456789",
+        "timeout 1000000", "retries 0", "fails 0% of the time", "q quit", "next failing try"] {
         assert text.contains(part)
     }
 }
@@ -141,7 +141,7 @@ test "long names that differ at the end stay apart on an 80 by 24 screen" {
     let text = screen(s, 80, 24)
     // One lane each, then the event line with its state.
     assert text.contains("benchmar") && text.contains("(arm) ") && text.contains("(x86) ")
-    assert text.contains("(x86) #1   success") && text.contains("next failing fate")
+    assert text.contains("(x86) #1   success") && text.contains("next failing try")
 }
 
 test "a full-size flow keeps the current task and the keys on an 80 by 24 screen" {
@@ -154,10 +154,10 @@ test "a full-size flow keeps the current task and the keys on an 80 by 24 screen
     let s = opened(Flow { seed: 0, workers: 2, capacity: 2, budget: 200, cancel: 0, tasks: move tasks })
     go(mut s, .Seek { tick: 64 })
     let text = screen(s, 80, 24)
-    assert text.contains("job-64") && text.contains("next failing fate")
-    go(mut s, .Fates)
+    assert text.contains("job-64") && text.contains("next failing try")
+    go(mut s, .Tries)
     let panel = screen(s, 80, 24)
-    assert panel.contains("Fates, seeds 0 to 99") && panel.contains("next failing fate")
+    assert panel.contains("Tries 0 to 99") && panel.contains("next failing try")
 }
 
 test "both kinds of runner wait read on an 80 by 24 screen" {
@@ -170,7 +170,7 @@ test "both kinds of runner wait read on an 80 by 24 screen" {
     assert text.contains("┅━") && text.contains("┄✗") && !text.contains("─✗")
     go(mut s, .Seek { tick: 40 })
     let failed = screen(s, 80, 24)
-    assert failed.contains("No runner came in 40 ticks") && failed.contains("recorded attempts 1   passed 0")
+    assert failed.contains("No runner came in 40 ticks") && failed.contains("one of 1 recorded attempts, 0 passed")
     go(mut s, .First)
     assert screen(s, 80, 24).contains("no runner")
 }
@@ -181,4 +181,25 @@ test "the terminal chart shows failure and waiting without color" {
     let s = opened(move f)
     let text = screen(s, 100, 30)
     assert text.contains("✗") && text.contains("┄") && text.contains("blocked")
+}
+
+test "an import names its repository and hides units and costs on an 80 by 24 screen" {
+    let tasks: Vec<Job> = [
+        job("setup", 7), Job { deps: ["setup"], ..job("test", 60) }, Job { deps: ["setup"], ..job("lint", 5) },
+        Job { deps: ["test"], history: [Recorded { wait: 603, run: 171, passed: true }], ..job("mac", 1) }, job("docs", 9), job("site", 9)
+    ]
+    let s = opened(sourced(move tasks))
+    let text = screen(s, 80, 24)
+    for part in ["octo/app · CI", "Based on run 7 and its history", "All 1000 simulated tries pass. Half of those finish within 14 min 1 s",
+        "Shown: simulated try 0, passed in 14 min 1 s", "Slowest step: mac waited 10 min 3 s for a runner", "14:01", "site", "n next failing try"] {
+        assert text.contains(part)
+    }
+    for part in ["units", "cost", "budget", "t+", "tasks "] { assert !text.contains(part) }
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let .Some(a) = s.atlas else { return }
+    assert a.capacities.len() == 1
+    // Units that the user adds by hand count again.
+    let heavy = s.readings[0].trace.flow.clone()
+    heavy.tasks[0].units = 2
+    assert screen(opened(move heavy), 80, 24).contains("units")
 }
