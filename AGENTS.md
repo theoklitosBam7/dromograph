@@ -14,9 +14,9 @@ Every command warns that it ignores `.blood/` as a store. The warning is harmles
 
 ## Invariants
 
-**Replay.** A saved v1 trace replays only if `simulate` returns identical events. A change to event order, event fields or the failure draw therefore needs a new trace version, with v1 still replayable. Read [workflow semantics](README.md#workflow-semantics) before changing `model.blood`, `engine.blood` or `trace.blood`.
+**Replay.** A saved trace replays only if `simulate` returns identical events for its version. A change to event order, event fields or the failure draw therefore needs a new `VERSION`, with every older version still replayable. `tests/v1-trace.json` is a real v1 trace, so never regenerate it. Read [workflow semantics](README.md#workflow-semantics) before changing `model.blood`, `engine.blood` or `trace.blood`.
 
-**Fates.** `FATES` is 100 because `sample` in `engine.blood` reads the seed modulo 100. That makes the odds exact. Change the two together, or the odds become estimates.
+**Fates.** Pass rates are estimates from seeds 0 to 999, so present them as estimates. Failures must stay independent across tasks and attempts. All pool sizes use the same seeds, which keeps comparisons between sizes fair.
 
 **Deciding chain.** The chain from `study` accounts for every tick from zero to the finish, and each attempt starts when the one before it ends. A new reason to wait in the scheduler needs a matching `Cause` in `insight.blood`.
 

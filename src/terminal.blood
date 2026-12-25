@@ -154,14 +154,14 @@ priv fn draw_fates(s: Viewer, mut v: tui.View<Nav>) {
     let f = r.trace.flow
     v.row(tui.Box { gap: 4 }) { mut v =>
         v.col() { mut v =>
-            v.text("Fates by seed", inked(ASH))
+            v.text("Fates, seeds 0 to 99", inked(ASH))
             for row in 0..10 {
                 v.row() { mut v =>
                     v.text(pad("${row * 10}", 2), inked(FAINT))
                     for column in 0..10 {
                         let seed = row * 10 + column
                         let passed = r.fates[seed].passed
-                        let here = f.seed % FATES == seed
+                        let here = f.seed == seed
                         v.text(if passed { " ━" } else { " ✗" }, tui.TextOptions {
                             foreground: tui.Color.hex(if here { VEIN } else if passed { ASH } else { ARTERY }), bold: here, reverse: here })
                         v.on_click(.Seed { seed })
@@ -180,7 +180,7 @@ priv fn draw_fates(s: Viewer, mut v: tui.View<Nav>) {
 priv fn draw_pools(a: Atlas, f: Flow, finish: bool, mut v: tui.View<Nav>) {
     let columns = a.workers.len()
     v.col() { mut v =>
-        v.text(if finish { "Finish tick at p95" } else { "Passing fates by pool size" }, inked(ASH))
+        v.text(if finish { "Finish tick at p95" } else { "Pass rate % by pool size" }, inked(ASH))
         v.row() { mut v =>
             v.text("units\\workers", inked(FAINT))
             for w in a.workers { v.text(pad("$w", 5), inked(ASH)) }
@@ -192,7 +192,7 @@ priv fn draw_pools(a: Atlas, f: Flow, finish: bool, mut v: tui.View<Nav>) {
                     let at = row * columns + column
                     let o = a.cells[at]
                     let here = o.workers == f.workers && o.capacity == f.capacity
-                    let value = if !finish { "${o.passed}" } else if o.passed == 0 { "-" } else { "${o.p95}" }
+                    let value = if !finish { "${o.passed * 100 / FATES}" } else if o.passed == 0 { "-" } else { "${o.p95}" }
                     v.text(pad("$value${if at == a.best { "*" } else { " " }}", 5), tui.TextOptions {
                         foreground: tui.Color.hex(if here { VEIN } else { odds_color(o.passed) }), bold: at == a.best || here, reverse: here })
                     v.on_click(.Pool { workers: o.workers, capacity: o.capacity })
@@ -205,7 +205,7 @@ priv fn draw_pools(a: Atlas, f: Flow, finish: bool, mut v: tui.View<Nav>) {
 }
 
 pub fn odds_color(passed: u64) -> u32 {
-    if passed >= 90 { BONE } else if passed >= 50 { ASH } else if passed > 0 { AMBER } else { ARTERY }
+    if passed >= FATES / 10 * 9 { BONE } else if passed >= FATES / 2 { ASH } else if passed > 0 { AMBER } else { ARTERY }
 }
 
 pub fn draw_terminal(s: Viewer, mut v: tui.View<Nav>) {

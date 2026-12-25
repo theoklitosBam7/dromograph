@@ -153,7 +153,7 @@ priv fn draw_seeds(s: Viewer, mut v: ui.View<Nav>) {
             v.row_ix(row, ui.Box { gap: 3.0 }) { mut v =>
                 for column in 0..20 {
                     let seed = row * 20 + column
-                    let here = r.trace.flow.seed % FATES == seed
+                    let here = r.trace.flow.seed == seed
                     let passed = r.fates[seed].passed
                     let fill = if passed { color(BONE, 0.30) } else { color(ARTERY) }
                     let look = v.style(ui.Style { bg: .Some(if here { color(VEIN) } else { fill }), hover_bg: .Some(color(VEIN, 0.7)), radius: 2.0 })
@@ -171,7 +171,7 @@ priv fn draw_map(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
     let f = s.readings[s.selected].trace.flow
     let columns = a.workers.len()
     let by_passes = passes_differ(a)
-    v.text("pools", if by_passes { "Passing fates by pool size" } else { "Finish tick at p95 by pool size" }, looks.title)
+    v.text("pools", if by_passes { "Pass rate % by pool size" } else { "Finish tick at p95 by pool size" }, looks.title)
     v.text("axes", "workers across, units down", looks.quiet)
     let small = v.style(ui.Style { color: .Some(color(ASH)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right) })
     let across = v.style(ui.Style { color: .Some(color(ASH)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center) })
@@ -197,7 +197,7 @@ priv fn draw_map(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
                         font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center)
                         radius: 2.0, pad: ui.Insets.zero()
                     })
-                    v.button_box("c$column", if by_passes { "${o.passed}" } else { "${o.p95}" }, .Fixed(cell), .Fixed(20.0), look, .Pool { workers: o.workers, capacity: o.capacity })
+                    v.button_box("c$column", if by_passes { "${o.passed * 100 / FATES}" } else { "${o.p95}" }, .Fixed(cell), .Fixed(20.0), look, .Pool { workers: o.workers, capacity: o.capacity })
                 }
             }
         }
@@ -213,7 +213,7 @@ priv fn draw_rail(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
         stepper(mut v, looks, "units", "${f.capacity}", .FewerUnits, .MoreUnits)
         stepper(mut v, looks, "seed", "${f.seed}", .PreviousSeed, .NextSeed)
         v.spacer("s1", .Fill, .Fixed(8.0))
-        v.text("fates", "All 100 fates", looks.title)
+        v.text("fates", "Fates of seeds 0 to 99", looks.title)
         v.text("fatesum", fate_summary(s), looks.quiet)
         draw_seeds(s, mut v)
         if next_failure(s).is_some() { v.button_styled("failure", "Show the next failure", looks.key, .NextFailure) }

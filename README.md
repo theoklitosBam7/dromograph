@@ -22,7 +22,7 @@ blood build
 ./dromograph fates examples/release.json
 ```
 
-`examples/release.json` is a release pipeline with a deadline at tick 40. It passes with its own seed, 7, but fails for 46 of the 100 possible seeds. In either viewer, go to the next failing seed, which is 37, then raise the units from 6 to 7. That seed now passes at tick 39.
+`examples/release.json` is a release pipeline with a deadline at tick 40. It passes with its own seed, 27, but fails for about half of the 1,000 seeds that Dromograph tries. In either viewer, go to the next failing seed, which is 28, then raise the units from 6 to 8. That seed now passes at tick 38.
 
 ## Commands
 
@@ -32,7 +32,7 @@ blood build
 | --- | --- |
 | `run FLOW [TRACE]` | Prints the events. With a second path, also saves a trace to that new file |
 | `explain RUN` | Prints the attempts that decided the finish time, and why each one started when it did |
-| `fates RUN` | Prints pass counts and finish times for each pool size it tries |
+| `fates RUN` | Prints pass rates and finish times for each pool size it tries |
 | `tui RUN...` | Opens one or more runs in the terminal viewer |
 | `gui RUN...` | Opens one or more runs in the macOS window |
 | `replay TRACE` | Checks a trace and prints its events |
@@ -77,15 +77,17 @@ The terminal needs at least 80×24. If the tasks do not fit, the lanes follow th
 
 ## Fates
 
-A fate is the outcome of one seed. The failure draw uses the seed modulo 100, so 100 seeds cover every history a workflow can have. `fates` runs all of them for each pool size it tries.
+A fate is the outcome of one seed. `fates` runs seeds 0 to 999 for each pool size it tries. The viewers draw the first 100 of these seeds, and their pass rates cover all 1,000.
 
 It finds the most workers and units the workflow uses when neither is limited. It then tries up to eight evenly spaced values of each, plus the current ones. Small workflows get every size in that range. Larger ones get a sample, so a size between two rows can be better than the reported best.
 
 The best pool has the most passing fates, then the earliest p95 finish, then the fewest workers, then the fewest units. Finish times cover passing fates only, so compare them between sizes with similar pass counts.
 
-Pass counts are exact for the simulated model. They do not predict real workers, whose failures do not follow this draw.
+A pass rate is an estimate. For 95 of every 100 workflows it is within about 3 points of the exact rate for the simulated model. For example, three tasks that each fail 30% of the time pass together 34.3% of the time, and Dromograph reports about 34%. Every pool size uses the same seeds, so a difference between two sizes comes from the pool and not from different draws.
 
-On a 10-core Apple Silicon Mac, the 4,000 simulations for `examples/release.json` take about 1 ms, or 4 ms with `BLOOD_THREADS=1`. The output is identical.
+The model assumes that failures are independent. Real failures often have a shared cause, such as a network outage, so a real pass rate can differ even if every `fail_pct` is correct.
+
+On a 10-core Apple Silicon Mac, the 40,000 simulations for `examples/release.json` take about 10 ms, or 55 ms with `BLOOD_THREADS=1`. The output is identical.
 
 ## Workflow semantics
 
@@ -112,13 +114,13 @@ On a 10-core Apple Silicon Mac, the 4,000 simulations for `examples/release.json
 | `fail_pct` | Failure threshold, 0 to 100 |
 
 - **Timeouts:** an attempt times out when `ticks` is greater than `timeout`. If they are equal, it can still pass.
-- **Failures:** an attempt fails if its draw is below `fail_pct`. The draw is (seed mod 100 + 7 × task position + 41 × earlier attempts) mod 100, with positions counted from 0. Draws are correlated by design.
+- **Failures:** an attempt fails if its draw is below `fail_pct`. The draw is the xxHash64 of the text `ID#ATTEMPT`, such as `test#1`, with `seed` as the hash seed, modulo 100. It does not depend on the position of the task in the file, so you can reorder tasks and keep the same failures.
 - **Retries:** a failed attempt is queued again at once, but it can still wait for a worker or units.
 - **Budget:** each attempt is charged when it starts, with no refunds. A task that is ready but costs more than the remaining budget fails.
 - **Failed tasks:** a task that fails for good blocks every task that depends on it. Independent tasks continue.
 - **Cancellation:** it happens before any attempt that would finish on the same tick.
 
-In the demo, `test` and `lint` start together at tick 2. `test` fails at tick 6 with draw 49, passes on its second attempt, and `ship` finishes at tick 11 with 13 spent. Set `cancel` to 3 to interrupt both workers.
+In the demo, `test` and `lint` start together at tick 2. `test` fails at tick 6 with draw 54, passes on its second attempt, and `ship` finishes at tick 11 with 13 spent. Set `cancel` to 3 to interrupt both workers.
 
 ## Trace output policy
 
@@ -131,6 +133,8 @@ RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dromograph.XXXXXX")
 ```
 
 A trace holds the workflow and its events. Replay simulates the workflow again and compares every event. This detects changes, but it does not prove who wrote the file.
+
+New traces have version 2. Version 1 traces still replay and open, and what-ifs on them keep the version 1 draw: (seed mod 100 + 7 × task position + 41 × earlier attempts) mod 100, with positions counted from 0. Those failures are correlated, so the pass rates of a version 1 trace can be far too high or too low. For independent failures, run `fates` on the workflow file.
 
 Choose a new path each time, outside temporary storage if you want to keep the trace. Dromograph refuses any path that exists, including symlinks and other names for the input file. It writes the trace to a staging file that only you can read, then publishes it with a hard link, so readers never see a partial trace. The filesystem must support hard links.
 
@@ -152,7 +156,7 @@ Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keep
 | `validate` | A workflow | Whether the workflow is valid |
 | `simulate` | A workflow | The complete trace |
 | `explain` | A workflow | The attempts that decided the finish time, with reasons |
-| `forecast` | A workflow | Pass counts and finish times for each pool size tried, the best size, and the seeds that fail now |
+| `forecast` | A workflow | Pass counts out of 1,000 and finish times for each pool size tried, the best size, and the first 20 seeds that fail now |
 | `replay` | A trace | Whether the trace replays |
 
 The workflow or trace object is the arguments object itself. Results contain `structuredContent` and the same data as JSON text.
@@ -208,7 +212,7 @@ The source is in `src/`, with the Blood tests beside it. The smoke tests are in 
 | `main.blood` | Commands and exit status |
 | `model.blood` | Workflow and event types, and validation |
 | `engine.blood` | The scheduler and the failure draw |
-| `trace.blood` | The version 1 trace format and replay |
+| `trace.blood` | The trace format, its versions and replay |
 | `publish.blood` | Safe trace writes |
 | `insight.blood` | Attempts, waits and the chain that decided the finish time |
 | `fates.blood` | The sweep over seeds and pool sizes |
@@ -240,11 +244,11 @@ Build before the smoke tests, because they run the built program.
 | 128 enumerated inputs | The same rules for every input in a 7-bit set of three-task workflows |
 | An 11-state abstract model | Both completion orders and cancellation around a task with two dependencies |
 | 400 sampled histories | The deciding chain covers every tick from zero to the finish |
-| 200 sampled histories | A seed and the same seed plus a multiple of 100 give the same events |
-| Odds worked out by hand | Pass counts, median and p95 for one workflow |
+| Exact probabilities | Pass rates within 4.5 points for three independent tasks and for one task with a retry |
+| Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |
 | Threaded and inline sweeps | Identical results for one workflow |
 | Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout |
-| Smoke tests | Trace files with six competing writers, MCP requests and limits, reports, SVG export, errors on stderr with an empty stdout, and the terminal viewer when its pseudo-terminal closes |
+| Smoke tests | A saved version 1 trace, the version 2 draw against a separate Python version, trace files with six competing writers, MCP requests and limits, reports, SVG export, errors on stderr with an empty stdout, and the terminal viewer when its pseudo-terminal closes |
 
 These tests do not prove the scheduler correct for every workflow. The abstract model checks its own rules, not the scheduler code. No automated test sends input to the live window or to a real terminal.
 

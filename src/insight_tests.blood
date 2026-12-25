@@ -6,8 +6,8 @@ priv fn job(id: str, ticks: u64, units: u64 = 1) -> Job {
 
 priv fn traced(move f: Flow) -> Trace {
     provide { std.tasks.Tasks.Deterministic } {
-        let events = simulate(f)
-        Trace { version: 1, flow: move f, events: move events }
+        let events = simulate(f, VERSION)
+        Trace { version: VERSION, flow: move f, events: move events }
     }
 }
 

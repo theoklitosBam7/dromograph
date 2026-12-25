@@ -33,9 +33,21 @@ test "a what-if never changes the opened run" {
 test "next failure lands on a failing seed" {
     let s = opened(flaky())
     go(mut s, .NextFailure)
-    // From seed 42 the first doomed seed is 93.
-    assert s.readings[s.selected].trace.flow.seed == 93
+    // From seed 42 the first doomed seed is 45.
+    assert s.readings[s.selected].trace.flow.seed == 45
     assert !s.readings[s.selected].study.passed
+}
+
+test "a what-if on a version 1 trace keeps its failure draw" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = flaky()
+        let events = simulate(f, 1)
+        let s = Viewer.open([Trace { version: 1, flow: move f, events: move events }])
+        navigate(mut s, .NextFailure)
+        // The version 1 draws first fail twice at seed 93.
+        assert s.readings[1].trace.flow.seed == 93 && replay_ok(s.readings[1].trace)
+        assert fate_summary(s).contains("86.0% of correlated v1 fates")
+    }
 }
 
 test "capacity steps along the sweep and stops at its ends" {
@@ -134,12 +146,12 @@ test "a full-size flow keeps the current task and the keys on an 80 by 24 screen
     assert text.contains("job-64") && text.contains("next failing fate")
     go(mut s, .Fates)
     let panel = screen(s, 80, 24)
-    assert panel.contains("Fates by seed") && panel.contains("next failing fate")
+    assert panel.contains("Fates, seeds 0 to 99") && panel.contains("next failing fate")
 }
 
 test "the terminal chart shows failure and waiting without color" {
     let f = flaky()
-    f.seed = 93
+    f.seed = 45
     let s = opened(move f)
     let text = screen(s, 100, 30)
     assert text.contains("✗") && text.contains("┄") && text.contains("blocked")

@@ -29,7 +29,7 @@ priv fn sound(seed: u64) -> bool {
     provide { std.tasks.Tasks.Deterministic } {
         let f = varied(seed)
         if validate(f) != "" { return false }
-        let events = simulate(f)
+        let events = simulate(f, VERSION)
         let live = [false, false, false]
         let ended = [false, false, false]
         let attempts: Vec<u64> = [0, 0, 0]
@@ -109,8 +109,8 @@ test "invalid graphs" {
 test "replay detects a changed event" {
     provide { std.tasks.Tasks.Deterministic } {
         let f = fixture(14)
-        let events = simulate(f)
-        let t = Trace { version: 1, flow: move f, events: move events }
+        let events = simulate(f, VERSION)
+        let t = Trace { version: VERSION, flow: move f, events: move events }
         assert replay_ok(t)
         t.events[0].attempt = 7
         assert !replay_ok(t)
@@ -121,12 +121,12 @@ test "weighted capacity serializes independent jobs and cancellation wins ties" 
     provide { std.tasks.Tasks.Deterministic } {
         let f = fixture(15)
         f.tasks[0].units = 2
-        let events = simulate(f)
+        let events = simulate(f, VERSION)
         assert events[0].units == 2
         assert events[1].tick == 2
         for e in events { assert e.units <= 2 }
         f.cancel = 2
-        let stopped = simulate(f)
+        let stopped = simulate(f, VERSION)
         assert stopped.len() == 4
         for i in 1..4 {
             assert stopped[i].state == "cancelled"

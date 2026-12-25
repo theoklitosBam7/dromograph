@@ -5,7 +5,7 @@ priv fn flow_schema() -> str {
 }
 
 priv fn trace_schema() -> str {
-    r#"{"type":"object","properties":{"version":{"const":1},"flow":"FLOW","events":{"type":"array","maxItems":256,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":0},"task":{"type":"integer","minimum":0},"attempt":{"type":"integer","minimum":0},"active":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"spent":{"type":"integer","minimum":0},"state":{"type":"string"}},"required":["tick","task","attempt","active","units","spent","state"],"additionalProperties":false}}},"required":["version","flow","events"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema())
+    r#"{"type":"object","properties":{"version":{"enum":[1,2]},"flow":"FLOW","events":{"type":"array","maxItems":256,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":0},"task":{"type":"integer","minimum":0},"attempt":{"type":"integer","minimum":0},"active":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"spent":{"type":"integer","minimum":0},"state":{"type":"string"}},"required":["tick","task","attempt","active","units","spent","state"],"additionalProperties":false}}},"required":["version","flow","events"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema())
 }
 
 @derive(Copy, std.Json)
@@ -18,9 +18,10 @@ priv struct Step { task: str, attempt: u64, start: u64, end: u64, ending: str, r
 @derive(std.Json)
 priv struct Explanation { passed: bool, finish: u64, floor: u64, spent: u64, wasted: u64, summary: str, steps: Vec<Step> }
 
-/// Exact odds over all 100 outcomes, now and at every pool size worth trying.
+/// Estimated odds, now and at every pool size worth trying. Each `passed` is a
+/// count out of `fates`.
 @derive(std.Json)
-priv struct Forecast { runs: u64, current: Odds, best: Odds, sizes: Vec<Odds>, failing_seeds: Vec<u64> }
+priv struct Forecast { fates: u64, runs: u64, current: Odds, best: Odds, sizes: Vec<Odds>, failing_seeds: Vec<u64> }
 
 priv fn explain(t: Trace) -> Explanation {
     let s = study(t)
@@ -35,14 +36,10 @@ priv fn explain(t: Trace) -> Explanation {
 }
 
 priv fn forecast(f: Flow) -> Forecast needs { std.tasks.Tasks } {
-    let map = atlas(f)
-    let all = fates(f)
-    let failing: Vec<u64> = []
-    for seed in 0..all.len() {
-        if !all[seed].passed { failing.push(seed) }
-    }
-    Forecast { runs: map.cells.len() * FATES, current: odds(f, all), best: map.cells[map.best],
-        sizes: map.cells.clone(), failing_seeds: move failing }
+    let map = atlas(f, VERSION)
+    let all = fates(f, VERSION)
+    Forecast { fates: FATES, runs: map.cells.len() * FATES, current: odds(f, all), best: map.cells[map.best],
+        sizes: map.cells.clone(), failing_seeds: failing_seeds(all) }
 }
 
 priv fn handle(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.tasks.Tasks } fails { mcp.Error } {
@@ -60,9 +57,9 @@ priv fn handle(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.tasks.Tasks }
     if call.name == "validate" { return mcp.Tool.Result.structured(Verdict { valid: true })? }
     if call.name == "forecast" { return mcp.Tool.Result.structured(forecast(f))? }
     if call.name != "simulate" && call.name != "explain" { return mcp.Tool.Result.error("Unknown tool") }
-    let events = simulate(f)
+    let events = simulate(f, VERSION)
     if events.len() > 256 { return mcp.Tool.Result.error("Maximum 256 events") }
-    let t = Trace { version: 1, flow: move f, events: move events }
+    let t = Trace { version: VERSION, flow: move f, events: move events }
     if call.name == "explain" { return mcp.Tool.Result.structured(explain(t))? }
     if std.json.encode(t).len() > 48000 { return mcp.Tool.Result.error("Trace exceeds 48000 bytes") }
     mcp.Tool.Result.structured(t)?
@@ -74,8 +71,8 @@ pub fn serve() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
             mcp.Tool.new("validate", "Check an inline workflow.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("simulate", "Return a deterministic simulated trace.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("explain", "Simulate an inline workflow and list the attempts that decided its finish time, with the reason each one started when it did.", mcp.Schema.parse(flow_schema())?),
-            mcp.Tool.new("forecast", "Run all 100 possible outcomes of an inline workflow at every useful worker count and capacity. Returns exact pass counts, finish ticks and the smallest best pool.", mcp.Schema.parse(flow_schema())?),
-            mcp.Tool.new("replay", "Check an inline v1 trace.", mcp.Schema.parse(trace_schema())?)
+            mcp.Tool.new("forecast", "Simulate an inline workflow with 1000 seeds at every useful worker count and capacity. Returns pass counts out of 1000, finish ticks, the smallest best pool and the first 20 failing seeds. Pass rates are estimates, usually within 3 points for the simulated model.", mcp.Schema.parse(flow_schema())?),
+            mcp.Tool.new("replay", "Check an inline trace, version 1 or 2.", mcp.Schema.parse(trace_schema())?)
         ])?
         let config = mcp.Session.Config.new("dromograph", "0.1.0")
         config.max_message_bytes = 131072

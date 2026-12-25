@@ -37,6 +37,14 @@ with tempfile.TemporaryDirectory() as root:
     assert out.stat().st_mode & 0o077 == 0
     assert cli("replay", out).stdout == cli("run", source).stdout
     trace = json.loads(out.read_bytes())
+    assert trace["version"] == 2
+    # Saved by the last program that wrote version 1. It must replay, but not as version 2.
+    old = Path("tests/v1-trace.json")
+    assert b"canary #1   failure" in cli("replay", old).stdout
+    assert b"version 1 trace are correlated" in cli("fates", old).stdout
+    renamed = Path(root, "renamed")
+    renamed.write_text(json.dumps(dict(json.loads(old.read_bytes()), version=2)))
+    assert refused(cli("replay", renamed), b"does not replay")
     invalid = Path(root, "invalid")
     invalid.write_text(json.dumps(dict(json.loads(demo), workers=0)))
     binary = Path(root, "binary")
@@ -90,12 +98,12 @@ r = rpc([init, ready, request(2,"tools/list"), call(3,"simulate",flow),
          call(6,"simulate",dict(flow,path="forbidden")),
          call(7,"validate",dict(flow,tasks=flow["tasks"]*9)),
          call(8,"validate",dict(flow,tasks=[dict(flow["tasks"][0],extra=True)])),
-         call(9,"replay",dict(trace,version=2)), call(10,"explain",flow),
-         call(11,"forecast",flow), "{"])
+         call(9,"replay",dict(trace,version=3)), call(10,"explain",flow),
+         call(11,"forecast",flow), call(12,"replay",json.loads(Path("tests/v1-trace.json").read_bytes())), "{"])
 assert r[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {t["name"] for t in r[2]["result"]["tools"]} == {"validate","simulate","explain","forecast","replay"}
 assert r[3]["result"]["structuredContent"] == trace
-for i in (4,5):
+for i in (4,5,12):
     assert r[i]["result"]["structuredContent"]["valid"]
 for i in (6,7,8,9):
     assert r[i]["result"]["isError"]
@@ -103,9 +111,26 @@ why = r[10]["result"]["structuredContent"]
 assert [(s["task"], s["attempt"], s["start"], s["end"]) for s in why["steps"]] == [
     ("fetch",1,0,2), ("test",1,2,6), ("test",2,6,10), ("ship",1,10,11)]
 odds = r[11]["result"]["structuredContent"]
-# The test job draws seed+7, then seed+48 (mod 100), and fails below 55. Nothing else can fail.
-doomed = [s for s in range(100) if (s+7)%100 < 55 and (s+48)%100 < 55]
-assert odds["failing_seeds"] == doomed and odds["current"]["passed"] == 100 - len(doomed)
+
+def draw(seed, text):
+    """The version 2 draw, from the xxHash64 specification for inputs of 4 to 7 bytes."""
+    top = 2**64
+    p1, p2, p3, p5 = 0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9, 0x27D4EB2F165667C5
+    turn = lambda x, bits: (x << bits | x >> 64 - bits) % top
+    data = text.encode()
+    assert 4 <= len(data) < 8
+    h = (seed + p5 + len(data)) % top
+    h = (turn(h ^ int.from_bytes(data[:4], "little") * p1 % top, 23) * p2 + p3) % top
+    for byte in data[4:]:
+        h = turn(h ^ byte * p5 % top, 11) * p1 % top
+    h = (h ^ h >> 33) * p2 % top
+    h = (h ^ h >> 29) * p3 % top
+    return (h ^ h >> 32) % 100
+
+# The test job fails below 55 and has one retry. Nothing else can fail.
+doomed = [s for s in range(1000) if draw(s, "test#1") < 55 and draw(s, "test#2") < 55]
+assert odds["fates"] == 1000 and odds["current"]["passed"] == 1000 - len(doomed)
+assert odds["failing_seeds"] == doomed[:20]
 assert r[None]["error"]["code"] == -32700
 meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28",
         "io.modelcontextprotocol/clientCapabilities":{}}
@@ -137,7 +162,7 @@ with tempfile.TemporaryDirectory() as root:
     bad.write_text(json.dumps(dict(trace,events=[])))
     # Viewers and reports open a workflow file directly, and refuse a tampered trace.
     assert b"retried after test #1 failed" in cli("explain","examples/demo.json").stdout
-    assert b"86/100 pass" in cli("fates","examples/demo.json").stdout
+    assert f"{100 - len(doomed) / 10:.1f}% pass".encode() in cli("fates","examples/demo.json").stdout
     for command in ("replay","diagram","explain","fates","tui","gui"):
         assert refused(cli(command,bad), b"does not replay")
 print("Explanations, forecasts and trace refusal passed")

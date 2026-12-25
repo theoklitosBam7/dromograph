@@ -28,7 +28,7 @@ pub enum Nav {
 
 priv fn read(move t: Trace, base: Option<u64>) -> Reading needs { std.tasks.Tasks } {
     let found = study(t)
-    let all = fates(t.flow)
+    let all = fates(t.flow, t.version)
     Reading { trace: move t, study: move found, fates: move all, base }
 }
 
@@ -68,8 +68,10 @@ priv fn try_flow(mut s: Viewer, move f: Flow) needs { std.tasks.Tasks } {
     if std.json.encode(f) == std.json.encode(s.readings[base].trace.flow) {
         s.selected = base
     } else {
-        let events = simulate(f)
-        s.readings.push(read(Trace { version: 1, flow: move f, events: move events }, .Some(base)))
+        // Keep the draw of the opened run, so that only the change can alter the result.
+        let version = s.readings[base].trace.version
+        let events = simulate(f, version)
+        s.readings.push(read(Trace { version, flow: move f, events: move events }, .Some(base)))
         s.selected = s.readings.len() - 1
     }
     if at_end { s.cursor = last_event(s) } else { seek(mut s, tick) }
@@ -80,7 +82,7 @@ priv fn try_flow(mut s: Viewer, move f: Flow) needs { std.tasks.Tasks } {
 pub fn ensure_atlas(mut s: Viewer) needs { std.tasks.Tasks } {
     let base = base_run(s)
     if s.atlas.is_some() && s.atlas_run == base { return }
-    s.atlas = .Some(atlas(s.readings[base].trace.flow))
+    s.atlas = .Some(atlas(s.readings[base].trace.flow, s.readings[base].trace.version))
     s.atlas_run = base
 }
 
@@ -283,7 +285,7 @@ pub fn diagnosis(s: Viewer) -> str {
             }
             "Start"
         }
-        "failure" => "Injected failure: draw ${sample(t.flow.seed, e.task, e.attempt)} below threshold ${j.fail_pct}"
+        "failure" => "Injected failure: draw ${sample(t.version, t.flow.seed, e.task, j.id, e.attempt)} below threshold ${j.fail_pct}"
         "timeout" => "Deadline exceeded: ${j.ticks} ticks needed, ${j.timeout} allowed"
         "budget" => "Budget exhausted: ${t.flow.budget - e.spent} remaining"
         "blocked" => {
@@ -323,8 +325,9 @@ pub fn changes(s: Viewer) -> str {
 pub fn fate_summary(s: Viewer) -> str {
     let r = s.readings[s.selected]
     let o = odds(r.trace.flow, r.fates)
-    if o.passed == 0 { return "0 of 100 fates pass with this pool" }
-    "${o.passed} of 100 fates pass   median t+${o.median}   p95 t+${o.p95}"
+    let source = if r.trace.version == 1 { "correlated v1 fates" } else { "$FATES fates" }
+    if o.passed == 0 { return "0.0% of $source pass" }
+    "${pass_rate(o)}% of $source pass   median t+${o.median}   p95 t+${o.p95}"
 }
 
 /// The last eight deciding attempts, each with its ticks.

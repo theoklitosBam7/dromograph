@@ -1,5 +1,8 @@
 namespace dromograph
 
+/// The version of new traces. It selects the failure draw in `sample`.
+pub const VERSION: u64 = 2
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Trace { version: u64, flow: Flow, events: Vec<Event> }
@@ -10,5 +13,6 @@ pub fn line(t: Trace, i: u64) -> str {
 }
 
 pub fn replay_ok(t: Trace) -> bool needs { std.tasks.Tasks } {
-    t.version == 1 && validate(t.flow) == "" && std.json.encode(t.events) == std.json.encode(simulate(t.flow))
+    (t.version == 1 || t.version == VERSION) && validate(t.flow) == "" &&
+        std.json.encode(t.events) == std.json.encode(simulate(t.flow, t.version))
 }

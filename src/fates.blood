@@ -1,22 +1,23 @@
 namespace dromograph
 
-// `sample` reads the seed modulo 100, so 100 seeds cover every outcome a flow can have.
-pub const FATES: u64 = 100
+// Seeds 0 to 999 are a sample of the outcomes. Pass rates from it are estimates with
+// a 95% error of at most about 3 points. Every pool size sees the same seeds.
+pub const FATES: u64 = 1000
 
 @derive(Copy)
 pub struct Fate { passed: bool, finish: u64, spent: u64 }
 
-/// Results over all 100 fates for one pool size. The finish times cover passing
-/// fates only and are zero when `passed` is zero.
+/// Results over all fates for one pool size. `passed` counts fates out of `FATES`.
+/// The finish times cover passing fates only and are zero when `passed` is zero.
 @derive(Copy, std.Json)
 pub struct Odds { workers: u64, capacity: u64, passed: u64, median: u64, p95: u64, worst: u64, mean_cost: u64 }
 
-pub fn fates(f: Flow) -> Vec<Fate> needs { std.tasks.Tasks } {
+pub fn fates(f: Flow, version: u64) -> Vec<Fate> needs { std.tasks.Tasks } {
     let trial = f.clone()
     let all: Vec<Fate> = []
     for seed in 0..FATES {
         trial.seed = seed
-        let events = simulate(trial)
+        let events = simulate(trial, version)
         let one = Fate { passed: false, finish: 0, spent: 0 }
         let passes: u64 = 0
         for e in events {
@@ -51,17 +52,15 @@ pub fn odds(f: Flow, all: Vec<Fate>) -> Odds {
     result
 }
 
+priv struct Size { flow: Flow, version: u64 }
+
 // The sweep already runs one pool size per worker thread. Each size replays its
 // fates on the deterministic layer, which runs the same scheduler inline.
-priv fn odds_inline(f: Flow) -> Odds {
-    provide { std.tasks.Tasks.Deterministic } { odds(f, fates(f)) }
+priv fn odds_inline(size: Size) -> Odds {
+    provide { std.tasks.Tasks.Deterministic } { odds(size.flow, fates(size.flow, size.version)) }
 }
 
-pub fn sweep(sizes: Vec<Flow>) -> Vec<Odds> needs { std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(sizes, 1, odds_inline)
-}
-
-/// Every worker count against every capacity worth trying, 100 fates each.
+/// Every worker count against every capacity worth trying, all fates each.
 /// `cells` holds one row per capacity. `best` indexes the smallest pool with the
 /// most passing fates and, among those, the earliest p95 finish.
 pub struct Atlas { workers: Vec<u64>, capacities: Vec<u64>, cells: Vec<Odds>, best: u64 }
@@ -86,7 +85,7 @@ priv fn better(a: Odds, b: Odds) -> bool {
     a.capacity < b.capacity
 }
 
-pub fn atlas(f: Flow) -> Atlas needs { std.tasks.Tasks } {
+pub fn atlas(f: Flow, version: u64) -> Atlas needs { std.tasks.Tasks } {
     // The most this flow uses when nothing limits it bounds both axes.
     let free = f.clone()
     let widest: u64 = 1
@@ -101,23 +100,23 @@ pub fn atlas(f: Flow) -> Atlas needs { std.tasks.Tasks } {
     let most_units = widest
     for seed in 0..FATES {
         free.seed = seed
-        for e in simulate(free) {
+        for e in simulate(free, version) {
             most_workers = std.num.max(most_workers, e.active)
             most_units = std.num.max(most_units, e.units)
         }
     }
     let workers = axis(1, most_workers, f.workers)
     let capacities = axis(widest, most_units, f.capacity)
-    let sizes: Vec<Flow> = []
+    let sizes: Vec<Size> = []
     for c in capacities {
         for w in workers {
             let size = f.clone()
             size.workers = w
             size.capacity = c
-            sizes.push(move size)
+            sizes.push(Size { flow: move size, version })
         }
     }
-    let cells = sweep(sizes)
+    let cells = std.tasks.par_map_dynamic(sizes, 1, odds_inline)
     let best: u64 = 0
     for i in 0..cells.len() {
         if better(cells[i], cells[best]) { best = i }
@@ -137,7 +136,7 @@ pub fn passes_differ(a: Atlas) -> bool {
 /// A cell's worth from 0 (worst on the map) to 1 (best).
 pub fn merit(a: Atlas, o: Odds) -> f32 {
     if o.passed == 0 { return 0.0 }
-    if passes_differ(a) { return o.passed.to_f32() / 100.0 }
+    if passes_differ(a) { return o.passed.to_f32() / FATES.to_f32() }
     let slowest: u64 = 0
     for cell in a.cells { slowest = std.num.max(slowest, cell.p95) }
     let fastest = a.cells[a.best].p95
@@ -159,9 +158,24 @@ pub fn pad(text: str, width: u64) -> str {
     move result
 }
 
+/// The share of passing fates in percent, with one decimal.
+pub fn pass_rate(o: Odds) -> str {
+    let tenths = o.passed * 1000 / FATES
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// The first 20 seeds that fail, to open as examples.
+pub fn failing_seeds(all: Vec<Fate>) -> Vec<u64> {
+    let failing: Vec<u64> = []
+    for seed in 0..all.len() {
+        if !all[seed].passed && failing.len() < 20 { failing.push(seed) }
+    }
+    move failing
+}
+
 pub fn describe_odds(o: Odds) -> str {
-    if o.passed == 0 { return "0/100 pass   mean cost ${o.mean_cost}" }
-    "${o.passed}/100 pass   median t+${o.median}   p95 t+${o.p95}   worst t+${o.worst}   mean cost ${o.mean_cost}"
+    if o.passed == 0 { return "0.0% pass   mean cost ${o.mean_cost}" }
+    "${pass_rate(o)}% pass   median t+${o.median}   p95 t+${o.p95}   worst t+${o.worst}   mean cost ${o.mean_cost}"
 }
 
 priv fn table(a: Atlas, title: str, value: Odds -> str) -> str {
@@ -181,20 +195,22 @@ priv fn table(a: Atlas, title: str, value: Odds -> str) -> str {
     move result
 }
 
-pub fn fates_report(f: Flow, a: Atlas, all: Vec<Fate>) -> str {
+pub fn fates_report(t: Trace, a: Atlas, all: Vec<Fate>) -> str {
+    let f = t.flow
     let best = a.cells[a.best]
-    let result = "100 fates x ${a.cells.len()} pool sizes = ${a.cells.len() * FATES} simulated runs\n\n"
+    let result = "$FATES fates x ${a.cells.len()} pool sizes = ${a.cells.len() * FATES} simulated runs\n"
+    result.push(if t.version == 1 {
+        "Failures in a version 1 trace are correlated, so these pass rates can mislead.\nRun fates on the workflow file for independent failures.\n\n"
+    } else { "Pass rates are estimates, usually within 3 points for this simulated model.\n\n" })
     if odds_at(a, f.workers, f.capacity) is .Some(now) {
         result.push("now    ${now.workers} workers, ${now.capacity} units   ${describe_odds(now)}\n")
     }
     result.push("best*  ${best.workers} workers, ${best.capacity} units   ${describe_odds(best)}\n\n")
-    result.push(table(a, "Passing fates out of 100", { o => "${o.passed}" }))
+    result.push(table(a, "Pass rate in percent", { o => pass_rate(o) }))
     result.push("\n")
     result.push(table(a, "Finish tick at p95 of passing fates", { o => if o.passed == 0 { "-" } else { "${o.p95}" } }))
     let failing = ""
-    for seed in 0..all.len() {
-        if !all[seed].passed { failing.push(" $seed") }
-    }
-    if !failing.is_empty() { result.push("\nSeeds that fail with the current pool:$failing\n") }
+    for seed in failing_seeds(all) { failing.push(" $seed") }
+    if !failing.is_empty() { result.push("\nFirst seeds that fail with the current pool:$failing\n") }
     move result
 }

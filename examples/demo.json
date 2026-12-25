@@ -1,5 +1,5 @@
 {
-  "seed": 42, "workers": 2, "capacity": 3, "budget": 18, "cancel": 0,
+  "seed": 41, "workers": 2, "capacity": 3, "budget": 18, "cancel": 0,
   "tasks": [
     {"id":"fetch","deps":[],"ticks":2,"units":1,"cost":2,"timeout":5,"retries":0,"fail_pct":0},
     {"id":"test","deps":["fetch"],"ticks":4,"units":2,"cost":4,"timeout":5,"retries":1,"fail_pct":55},

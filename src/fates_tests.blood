@@ -9,34 +9,39 @@ priv fn flaky() -> Flow {
     ] }
 }
 
-test "a seed and the seed 100 later share one history" {
-    verify.property(seed: 3, trials: 200) { mut t =>
-        let f = varied(t.draw<u64>())
-        f.seed = t.pick(100)
-        let before = traced(f.clone())
-        f.seed += 100 * (1 + t.pick(1000))
-        std.json.encode(before.events) == std.json.encode(traced(move f).events)
+priv fn near(passed: u64, exact: u64) -> bool { passed + 45 > exact && passed < exact + 45 }
+
+test "failures are independent across tasks and attempts" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Three tasks at 30%: 0.7 cubed is 34.3%. Version 1 gave 56%.
+        let three = Flow { seed: 0, workers: 3, capacity: 3, budget: 9, cancel: 0, tasks: [
+            Job { fail_pct: 30, ..job("a", 1) }, Job { fail_pct: 30, ..job("b", 1) }, Job { fail_pct: 30, ..job("c", 1) }
+        ] }
+        assert near(odds(three, fates(three, VERSION)).passed, 343)
+        assert odds(three, fates(three, 1)).passed == 560
+        // One retry at 55%: 1 - 0.55 squared is 69.75%.
+        assert near(odds(flaky(), fates(flaky(), VERSION)).passed, 698)
     }
 }
 
-test "odds match draws worked out by hand" {
+test "version 1 odds match draws worked out by hand" {
     provide { std.tasks.Tasks.Deterministic } {
         let f = flaky()
-        let all = fates(f)
+        let all = fates(f, 1)
         // Job 1 draws seed + 7, then seed + 48, and fails below 55.
-        for seed in 0..100 {
+        for seed in 0..FATES {
             assert all[seed].passed == !((seed + 7) % 100 < 55 && (seed + 48) % 100 < 55)
         }
         let o = odds(f, all)
-        assert o.passed == 86
-        // One worker: 4 + 3 + 1 ticks, or 3 more after a retry. 41 of the 86 retry.
+        assert o.passed == 860
+        // One worker: 4 + 3 + 1 ticks, or 3 more after a retry. 41 of every 86 retry.
         assert o.median == 8 && o.p95 == 11 && o.worst == 11
     }
 }
 
 test "the best pool is the smallest that nothing beats" {
     provide { std.tasks.Tasks.Deterministic } {
-        let a = atlas(flaky())
+        let a = atlas(flaky(), VERSION)
         assert a.workers.len() == 2 && a.capacities.len() == 1
         let best = a.cells[a.best]
         assert best.workers == 2 && best.capacity == 2
@@ -46,8 +51,8 @@ test "the best pool is the smallest that nothing beats" {
 }
 
 test "threads and the inline layer sweep to the same result" {
-    let inline = provide { std.tasks.Tasks.Deterministic } { std.json.encode(atlas(varied(23)).cells) }
-    let threaded = provide { std.tasks.PoolTasks } { std.json.encode(atlas(varied(23)).cells) }
+    let inline = provide { std.tasks.Tasks.Deterministic } { std.json.encode(atlas(varied(23), VERSION).cells) }
+    let threaded = provide { std.tasks.PoolTasks } { std.json.encode(atlas(varied(23), VERSION).cells) }
     assert inline == threaded
 }
 
@@ -57,8 +62,8 @@ test "limits near the integer maximum do not overflow" {
         let f = Flow { seed: 0, workers: 2, capacity: std.u64.MAX, budget: std.u64.MAX, cancel: 0, tasks: [
             Job { cost: half, ..job("a", 1, half) }, Job { cost: half - 1, ..job("b", 1, half) }
         ] }
-        let a = atlas(f)
-        assert a.cells[a.best].passed == 100
+        let a = atlas(f, VERSION)
+        assert a.cells[a.best].passed == FATES
         assert a.cells[a.best].mean_cost == std.u64.MAX
     }
 }

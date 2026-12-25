@@ -1,5 +1,5 @@
 {
-  "seed": 7, "workers": 3, "capacity": 6, "budget": 90, "cancel": 40,
+  "seed": 27, "workers": 3, "capacity": 6, "budget": 90, "cancel": 40,
   "tasks": [
     {"id":"checkout","deps":[],"ticks":2,"units":1,"cost":1,"timeout":5,"retries":1,"fail_pct":3},
     {"id":"install","deps":["checkout"],"ticks":4,"units":2,"cost":3,"timeout":8,"retries":2,"fail_pct":12},

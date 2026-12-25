@@ -5,7 +5,7 @@ priv const USAGE: str = """
 
       run FLOW [TRACE]    simulate and print the events; save a trace to a new file
       explain RUN         show which attempts decided the finish time, and why
-      fates RUN           try all 100 outcomes on every useful pool size
+      fates RUN           estimate the pass rate on every useful pool size
       tui RUN...          open the terminal viewer
       gui RUN...          open the macOS viewer
       replay TRACE        check a saved trace and print its events
@@ -27,8 +27,8 @@ priv fn open_run(raw: str) -> Result<Trace, str> needs { std.tasks.Tasks } fails
     let flow = std.json.decode<Flow>(raw)?
     let problem = validate(flow)
     if problem != "" { return .Err("Invalid workflow: $problem") }
-    let events = simulate(flow)
-    .Ok(Trace { version: 1, flow: move flow, events: move events })
+    let events = simulate(flow, VERSION)
+    .Ok(Trace { version: VERSION, flow: move flow, events: move events })
 }
 
 priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
@@ -59,8 +59,8 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
             let flow = std.json.decode<Flow>(raw)?
             let problem = validate(flow)
             if problem != "" { return refuse("Invalid workflow: $problem") }
-            let events = simulate(flow)
-            let t = Trace { version: 1, flow: move flow, events: move events }
+            let events = simulate(flow, VERSION)
+            let t = Trace { version: VERSION, flow: move flow, events: move events }
             if a.len() == 3 && !publish(a[2], t)? {
                 return refuse("Cannot publish trace. Choose a new writable path (existing, busy or unsupported destination).")
             }
@@ -91,9 +91,9 @@ priv fn report(kind: str, t: Trace) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
     }
     if kind == "fates" {
         let began = std.sys.Clock.now()
-        let map = atlas(t.flow)
+        let map = atlas(t.flow, t.version)
         let took = std.sys.Clock.now() - began
-        std.sys.Stdio.write_out(fates_report(t.flow, map, fates(t.flow)))?
+        std.sys.Stdio.write_out(fates_report(t, map, fates(t.flow, t.version)))?
         std.sys.Stdio.eprintln("Simulated in ${took / 1000000} ms of real time")
         return 0
     }
