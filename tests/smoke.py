@@ -62,7 +62,30 @@ with tempfile.TemporaryDirectory() as root:
         assert refused(cli(*args), reason), args
     helped = cli("--help")
     assert helped.returncode == 0 and b"dromograph gui example" in helped.stdout and helped.stderr == b""
-    example = cli("actions", "examples/actions.yml", "examples/actions-jobs.json", "examples/actions-history.json")
+    package = Path("package.blood").read_text()
+    assert cli("--version").stdout.decode() == "dromograph " + package.split('version: "')[1].split('"')[0] + "\n"
+    # The built-in example is the import of the example files, and every report accepts it.
+    example = cli("example")
+    assert example.stdout == cli("actions", "examples/actions.yml", "examples/actions-jobs.json", "examples/actions-history.json").stdout
+    assert all(cli(command, "example").returncode == 0 for command in ("run", "tries", "diagram"))
+    assert b'dromograph github "CI"' in cli("help", "github").stdout
+    # An installed program needs nothing from the repository.
+    bin_dir = Path(root, "my bin")
+    # CDPATH must not send the relative directory elsewhere, and umask must not open the program to others.
+    Path(root, "decoy", "my bin").mkdir(parents=True)
+    install = lambda: sp.run([Path("install.sh").absolute(), "my bin"], cwd=root, env=dict(os.environ, CDPATH=root + "/decoy"),
+                             umask=0, capture_output=True, timeout=300)
+    assert install().returncode == 0 and install().returncode == 0
+    assert [entry.name for entry in bin_dir.iterdir()] == ["dromograph"]
+    assert (bin_dir / "dromograph").stat().st_mode & 0o777 == 0o755
+    empty = Path(root, "empty")
+    empty.mkdir()
+    p = sp.run([bin_dir / "dromograph", "explain", "example"], cwd=empty, env={}, capture_output=True, timeout=10)
+    assert p.returncode == 0 and p.stdout == cli("explain", "example").stdout and p.stderr == b""
+    (bin_dir / "dromograph").write_bytes(b"other program")
+    p = install()
+    assert p.returncode == 1 and b"is not Dromograph" in p.stderr and (bin_dir / "dromograph").read_bytes() == b"other program"
+    print("Installer, built-in example and printed commands passed")
     # A stand-in for gh records each request and answers from the example files.
     fake = Path(root, "fake")
     fake.mkdir()

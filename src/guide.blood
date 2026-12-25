@@ -1,0 +1,79 @@
+namespace dromograph
+
+/// The import of the three `examples/actions*` files, so that an installed program
+/// has something to show. The smoke tests compare the two.
+pub const EXAMPLE: str = r#"{
+  "source": {"repository":"octo-org/shop","workflow":"CI","run":1001,"branch":"feature/search","date":"2026-01-05"},
+  "seed": 0, "workers": 7, "capacity": 7, "budget": 1000000000, "cancel": 0,
+  "tasks": [
+    {"id":"changes","deps":[],"ticks":10,"units":1,"cost":1,"timeout":1000000,"retries":0,"fail_pct":0,
+      "history":[{"wait":3,"run":7,"passed":true},{"wait":2,"run":7,"passed":true}]},
+    {"id":"Lint","deps":[],"ticks":70,"units":1,"cost":1,"timeout":1000000,"retries":0,"fail_pct":0,
+      "history":[{"wait":4,"run":66,"passed":true}]},
+    {"id":"build","deps":["changes"],"ticks":123,"units":1,"cost":1,"timeout":1000000,"retries":0,"fail_pct":0,
+      "history":[{"wait":3,"run":120,"passed":true},{"wait":901,"run":0,"passed":false},{"wait":240,"run":125,"passed":true}]},
+    {"id":"Test on ubuntu-latest","deps":["changes"],"ticks":124,"units":1,"cost":1,"timeout":1000000,"retries":0,"fail_pct":0,
+      "history":[{"wait":3,"run":120,"passed":true},{"wait":3,"run":118,"passed":true}]},
+    {"id":"Test on windows-latest","deps":["changes"],"ticks":300,"units":1,"cost":1,"timeout":1000000,"retries":0,"fail_pct":0,
+      "history":[{"wait":9,"run":290,"passed":true},{"wait":5,"run":240,"passed":false},{"wait":6,"run":274,"passed":true}]},
+    {"id":"Browser tests","deps":["changes","build"],"ticks":207,"units":1,"cost":1,"timeout":1000000,"retries":0,"fail_pct":0,
+      "history":[{"wait":6,"run":200,"passed":true}]},
+    {"id":"publish / upload","deps":["Lint","Test on ubuntu-latest","Test on windows-latest","Browser tests"],"ticks":35,"units":1,"cost":1,"timeout":1000000,"retries":0,"fail_pct":0,
+      "history":[{"wait":4,"run":30,"passed":true}]}
+  ]
+}
+"#
+
+/// What `help github` prints. The docs refer to it for the steps by hand.
+pub const GITHUB_HELP: str = r#"Simulate your own GitHub Actions workflow
+
+You need gh, signed in: https://cli.github.com
+In a clone of your repository, the first command lists the workflows, and the second
+reads the recent runs of one and opens the window. Put your workflow in place of CI:
+
+  dromograph github
+  dromograph github "CI"
+
+It takes the newest run that passed without a rerun. To choose one yourself, find its ID
+and give that in place of the name:
+
+  gh run list
+  dromograph github 123456789
+
+To see each step, do the same by hand:
+
+1. Choose the workflow. The first command lists their names. Put yours in place of CI:
+
+  gh workflow list
+  WORKFLOW="CI"
+
+2. Take its newest run that passed without a rerun. To use a different one in which every
+job passed, set ID to its number from: gh run list
+
+  ID=$(gh run list --workflow "$WORKFLOW" --status success --limit 100 --json databaseId,attempt --jq 'map(select(.attempt == 1))[0].databaseId')
+
+3. Save its workflow file and its job list in a new folder:
+
+  DIR=$(mktemp -d)
+  FILE=$(gh api "repos/{owner}/{repo}/actions/runs/$ID" --jq '(.path | split("@")[0]) + "?ref=" + .head_sha')
+  gh api "repos/{owner}/{repo}/contents/$FILE" -H "Accept: application/vnd.github.raw" > "$DIR/ci.yml"
+  gh api "repos/{owner}/{repo}/actions/runs/$ID/jobs?per_page=100" > "$DIR/jobs.json"
+
+4. Turn them into a flow file, which Dromograph can simulate, and open it:
+
+  dromograph actions "$DIR/ci.yml" "$DIR/jobs.json" > "$DIR/flow.json"
+  dromograph gui "$DIR/flow.json"
+
+5. One run cannot show how often jobs fail or wait for a runner. For that, add the job
+lists of up to 60 more runs. The download takes about a minute:
+
+  mkdir "$DIR/runs"
+  for RUN in $(gh run list --workflow "$WORKFLOW" --status completed --limit 60 --json databaseId --jq '.[].databaseId'); do
+    gh api "repos/{owner}/{repo}/actions/runs/$RUN/jobs?per_page=100&filter=all" > "$DIR/runs/$RUN.json"
+  done
+  dromograph actions "$DIR/ci.yml" "$DIR/jobs.json" "$DIR"/runs/*.json > "$DIR/flow.json"
+  dromograph gui "$DIR/flow.json"
+
+The folder is temporary. To keep the result, copy flow.json from it. It holds the names of
+your repository, branch and jobs, so check it before you share it.
+"#

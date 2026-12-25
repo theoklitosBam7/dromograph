@@ -3,13 +3,13 @@ namespace dromograph
 priv const USAGE: str = """
     dromograph: see why a workflow took so long, how often it passes, and what a change does
 
-    Look at your own GitHub Actions runs, from a clone of your repository:
+    See an example, from an invented repository:
+
+      dromograph gui example
+
+    Then look at your own GitHub Actions runs, from a clone of your repository:
 
       dromograph github
-
-    Or open an example:
-
-      dromograph gui examples/release.json
 
     Commands:
 
@@ -30,12 +30,18 @@ priv const USAGE: str = """
       mcp                 serve the tools over stdio
       pi FILE | codex FILE
                           list event categories from a sanitized session
+      example             print the example, to save and edit it
+      help [github]       print this text, or how to import GitHub runs by hand
+      version             print the version
 
-    FLOW is a flow file: JSON that describes a workflow, as github writes it.
-    RUN is a flow file or a saved trace. Workflows are simulated and never run.
-    Only github uses the network, through gh, and only to read.
+    FLOW is a flow file: JSON that describes a workflow, as github and example write it.
+    RUN is a flow file or a saved trace. Both can be the word example. Workflows are
+    simulated and never run. Only github uses the network, through gh, and only to read.
 
     """
+
+// The same as in package.blood.
+priv const VERSION_TEXT: str = "dromograph 0.1.0\n"
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
     std.sys.Fs.read_text(path) catch {
@@ -79,8 +85,13 @@ priv fn read_trace(path: str, raw: str) -> Trace needs { std.tasks.Tasks } fails
 }
 
 // A flow file is simulated. A trace must replay exactly.
+// The built-in example, unless the path names a file such as ./example.
+priv fn run_text(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    if path == "example" { EXAMPLE.clone() } else { read_file(path)? }
+}
+
 priv fn open_run(path: str) -> Trace needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
-    let raw = read_file(path)?
+    let raw = run_text(path)?
     if raw.contains("\"events\"") { return read_trace(path, raw)? }
     read_flow(path, raw)?
 }
@@ -103,10 +114,22 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
             std.sys.Stdio.write_out(USAGE)?
             return 0
         }
+        if a[0] == "version" || a[0] == "--version" {
+            std.sys.Stdio.write_out(VERSION_TEXT)?
+            return 0
+        }
+        if a[0] == "example" {
+            std.sys.Stdio.write_out(EXAMPLE)?
+            return 0
+        }
         if std.sys.Fs.exists(a[0])? {
             let name = clean(a[0])
             return refuse("Say what to do with $name. For example: dromograph explain $name")
         }
+    }
+    if a.len() == 2 && a[0] == "help" && a[1] == "github" {
+        std.sys.Stdio.write_out(GITHUB_HELP)?
+        return 0
     }
     if a.len() >= 3 && a[0] == "actions" {
         let history: Vec<str> = []
@@ -129,7 +152,7 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     match a[0] {
         "pi" | "codex" => std.sys.Stdio.write_out(inspect(a[0], read_file(a[1])?)?)?
         "run" => {
-            let t = read_flow(a[1], read_file(a[1])?)?
+            let t = read_flow(a[1], run_text(a[1])?)?
             if a.len() == 3 && !publish(a[2], std.json.encode(t))? {
                 return refuse("Cannot publish trace. Choose a new writable path (existing, busy or unsupported destination).")
             }
