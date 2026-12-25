@@ -1,0 +1,73 @@
+namespace dromograph
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Job {
+    id: str, deps: Vec<str>, ticks: u64, units: u64, cost: u64,
+    timeout: u64, retries: u64, fail_pct: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Flow {
+    seed: u64, workers: u64, capacity: u64, budget: u64, cancel: u64,
+    tasks: Vec<Job>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Event {
+    tick: u64, task: u64, attempt: u64, state: str,
+    active: u64, units: u64, spent: u64
+}
+
+pub fn index_of(f: Flow, id: str) -> u64 {
+    for i in 0..f.tasks.len() {
+        if f.tasks[i].id == id { return i }
+    }
+    f.tasks.len()
+}
+
+/// Each task's dependencies as positions in `f.tasks`.
+pub fn dependencies(f: Flow) -> Vec<Vec<u64>> {
+    let all: Vec<Vec<u64>> = []
+    for j in f.tasks {
+        let own: Vec<u64> = []
+        for d in j.deps { own.push(index_of(f, d)) }
+        all.push(move own)
+    }
+    move all
+}
+
+pub fn validate(f: Flow) -> str {
+    let n = f.tasks.len()
+    if n == 0 || n > 128 || f.workers == 0 || f.capacity == 0 { return "invalid limits" }
+    for i in 0..n {
+        let j = f.tasks[i]
+        if j.id.is_empty() || j.id.len() > 32 || index_of(f, j.id) != i { return "invalid or duplicate id" }
+        for c in j.id.chars() {
+            if c < 33 || c > 126 { return "unsafe id" }
+        }
+        if j.ticks == 0 || j.ticks > 1000000 || j.timeout == 0 || j.retries > 16 || j.fail_pct > 100 || j.units == 0 || j.units > f.capacity { return "invalid task limits" }
+        let seen: Vec<str> = []
+        for d in j.deps {
+            if index_of(f, d) == n { return "undefined dependency" }
+            if seen.contains(d) { return "duplicate dependency" }
+            seen.push(d.clone())
+        }
+    }
+    let done: Vec<str> = []
+    while done.len() < n {
+        let before = done.len()
+        for j in f.tasks {
+            if done.contains(j.id) { continue }
+            let ready = true
+            for d in j.deps {
+                if !done.contains(d) { ready = false }
+            }
+            if ready { done.push(j.id.clone()) }
+        }
+        if before == done.len() { return "cycle" }
+    }
+    ""
+}

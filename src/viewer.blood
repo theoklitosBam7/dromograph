@@ -1,0 +1,342 @@
+namespace dromograph
+
+/// One run ready to view: the verified trace and everything derived from it.
+/// `base` is set on a what-if and names the run it started from.
+pub struct Reading { trace: Trace, study: Study, fates: Vec<Fate>, base: Option<u64> }
+
+/// `readings` holds the opened runs and at most one what-if, which is always last.
+/// Opened runs never change.
+pub struct Viewer {
+    readings: Vec<Reading>
+    selected: u64 = 0
+    cursor: u64 = 0
+    atlas: Option<Atlas> = .None
+    atlas_run: u64 = 0
+    show_fates: bool = false
+    playing: bool = false
+    beat: u64 = 0
+    due_ns: u64 = 0
+}
+
+@derive(Copy)
+pub enum Nav {
+    Back, Next, First, Last, Switch, Play, Beat { of: u64 }, Seek { tick: u64 },
+    MoreWorkers, FewerWorkers, MoreUnits, FewerUnits,
+    NextSeed, PreviousSeed, NextFailure, Seed { seed: u64 }, Pool { workers: u64, capacity: u64 },
+    Reset, Fates
+}
+
+priv fn read(move t: Trace, base: Option<u64>) -> Reading needs { std.tasks.Tasks } {
+    let found = study(t)
+    let all = fates(t.flow)
+    Reading { trace: move t, study: move found, fates: move all, base }
+}
+
+pub fn Viewer.open(move runs: Vec<Trace>) -> Viewer needs { std.tasks.Tasks } {
+    let readings: Vec<Reading> = []
+    for t in move runs { readings.push(read(move t, .None)) }
+    let s = Viewer { readings: move readings }
+    s.cursor = last_event(s)
+    move s
+}
+
+pub fn last_event(s: Viewer) -> u64 { s.readings[s.selected].trace.events.len() - 1 }
+
+/// The opened run behind the current view.
+pub fn base_run(s: Viewer) -> u64 { s.readings[s.selected].base ?? s.selected }
+
+priv fn seek(mut s: Viewer, tick: u64) {
+    let found: u64 = 0
+    let events = s.readings[s.selected].trace.events.len()
+    for i in 0..events {
+        if s.readings[s.selected].trace.events[i].tick <= tick { found = i }
+    }
+    s.cursor = found
+}
+
+priv fn drop_what_if(mut s: Viewer) {
+    let last = s.readings.len() - 1
+    if s.readings[last].base.is_some() { s.readings.truncate(last) }
+}
+
+// Show the flow as a what-if beside its opened run, at the same point in time.
+priv fn try_flow(mut s: Viewer, move f: Flow) needs { std.tasks.Tasks } {
+    let base = base_run(s)
+    let at_end = s.cursor == last_event(s)
+    let tick = s.readings[s.selected].trace.events[s.cursor].tick
+    drop_what_if(mut s)
+    if std.json.encode(f) == std.json.encode(s.readings[base].trace.flow) {
+        s.selected = base
+    } else {
+        let events = simulate(f)
+        s.readings.push(read(Trace { version: 1, flow: move f, events: move events }, .Some(base)))
+        s.selected = s.readings.len() - 1
+    }
+    if at_end { s.cursor = last_event(s) } else { seek(mut s, tick) }
+}
+
+/// Sweep pool sizes once for each opened run. A what-if changes only limits the
+/// sweep already covers, so it shares the map of its base run.
+pub fn ensure_atlas(mut s: Viewer) needs { std.tasks.Tasks } {
+    let base = base_run(s)
+    if s.atlas.is_some() && s.atlas_run == base { return }
+    s.atlas = .Some(atlas(s.readings[base].trace.flow))
+    s.atlas_run = base
+}
+
+// The neighbouring capacity on the sweep's axis, so one step always matters.
+priv fn next_capacity(s: Viewer, now: u64, up: bool) -> u64 {
+    let result = now
+    if s.atlas is .Some(a) {
+        for c in a.capacities {
+            if up && c > now { return c }
+            if !up && c < now { result = c }
+        }
+    }
+    result
+}
+
+pub fn next_failure(s: Viewer) -> Option<u64> {
+    let r = s.readings[s.selected]
+    for step in 1..=FATES {
+        let seed = (r.trace.flow.seed % FATES + step) % FATES
+        if !r.fates[seed].passed { return .Some(seed) }
+    }
+    .None
+}
+
+pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
+    let last = last_event(s)
+    let f = s.readings[s.selected].trace.flow.clone()
+    match msg {
+        .Back => { if s.cursor > 0 { s.cursor -= 1 } }
+        .Next => { if s.cursor < last { s.cursor += 1 } }
+        .First => s.cursor = 0
+        .Last => s.cursor = last
+        .Seek { tick } => seek(mut s, tick)
+        .Switch => {
+            s.selected = (s.selected + 1) % s.readings.len()
+            s.cursor = last_event(s)
+        }
+        .Play => {
+            s.playing = !s.playing
+            s.beat += 1
+            s.due_ns = 0
+            if s.playing && s.cursor == last { s.cursor = 0 }
+            return
+        }
+        .Beat { of } => {
+            if !s.playing || of != s.beat { return }
+            if s.cursor < last { s.cursor += 1 }
+            if s.cursor == last { s.playing = false }
+            return
+        }
+        .Fates => {
+            s.show_fates = !s.show_fates
+            if s.show_fates { ensure_atlas(mut s) }
+            return
+        }
+        .Reset => try_flow(mut s, s.readings[base_run(s)].trace.flow.clone())
+        .MoreWorkers => { if f.workers < f.tasks.len() { f.workers += 1; try_flow(mut s, move f) } }
+        .FewerWorkers => { if f.workers > 1 { f.workers -= 1; try_flow(mut s, move f) } }
+        .MoreUnits | .FewerUnits => {
+            ensure_atlas(mut s)
+            f.capacity = next_capacity(s, f.capacity, msg is .MoreUnits)
+            try_flow(mut s, move f)
+        }
+        .NextSeed => { f.seed = (f.seed % FATES + 1) % FATES; try_flow(mut s, move f) }
+        .PreviousSeed => { f.seed = (f.seed % FATES + FATES - 1) % FATES; try_flow(mut s, move f) }
+        .Seed { seed } => { f.seed = seed; try_flow(mut s, move f) }
+        .Pool { workers, capacity } => { f.workers = workers; f.capacity = capacity; try_flow(mut s, move f) }
+        .NextFailure => {
+            if next_failure(s) is .Some(seed) { f.seed = seed; try_flow(mut s, move f) }
+        }
+    }
+    s.playing = false
+}
+
+/// Time between events during playback: at most 12 seconds for a whole run.
+pub fn beat_ns(s: Viewer) -> u64 {
+    std.num.clamp(12000000000 / (last_event(s) + 1), 30000000, 350000000)
+}
+
+// The first dromograph scratched its trace into smoked paper. Bone lines on soot
+// carry the run, arterial red marks failure and venous blue marks what you control.
+pub const SOOT: u32 = 0x17130F
+pub const SMOKE: u32 = 0x241E18
+pub const RULE: u32 = 0x3A322A
+pub const FAINT: u32 = 0x6E6256
+pub const ASH: u32 = 0x9C9082
+pub const BONE: u32 = 0xF1E8D8
+pub const ARTERY: u32 = 0xF0564A
+pub const AMBER: u32 = 0xE5A93C
+pub const VEIN: u32 = 0x6FA8DC
+
+pub fn ending_color(e: Ending, critical: bool) -> u32 {
+    match e {
+        .Passed => if critical { BONE } else { ASH }
+        .Failed => ARTERY
+        .TimedOut => AMBER
+        .Cancelled => VEIN
+    }
+}
+
+pub fn now_tick(s: Viewer) -> u64 { s.readings[s.selected].trace.events[s.cursor].tick }
+
+/// The right edge of the chart. What-ifs share a scale with their base run so
+/// that a shorter bar means a faster run.
+pub fn horizon(s: Viewer) -> u64 {
+    let own = s.readings[s.selected].study.finish
+    let result = std.num.max(own, s.readings[base_run(s)].study.finish)
+    std.num.max(result, 1)
+}
+
+/// The tasks to show when only `rows` fit, keeping the task at the cursor in view.
+pub fn visible_tasks(s: Viewer, rows: u64) -> (u64, u64) {
+    let r = s.readings[s.selected]
+    let n = r.trace.flow.tasks.len()
+    if n <= rows { return (0, n) }
+    let task = r.trace.events[s.cursor].task
+    let first = std.num.min(task.saturating_sub(rows / 2), n - rows)
+    (first, first + rows)
+}
+
+/// A task's state at the cursor.
+pub fn status(s: Viewer, task: u64) -> str {
+    let r = s.readings[s.selected]
+    let k = s.cursor + 1
+    while k > 0 {
+        k -= 1
+        let e = r.trace.events[k]
+        if e.task != task { continue }
+        return match e.state {
+            "start" => "running"
+            "success" => "passed"
+            "failure" => "failed"
+            "timeout" => "timed out"
+            "retry" => "queued"
+            "budget" => "no budget"
+            _ => e.state.clone()
+        }
+    }
+    "waiting"
+}
+
+pub fn status_color(state: str) -> u32 {
+    match state {
+        "running" => BONE
+        "failed" => ARTERY
+        "timed out" | "no budget" | "queued" => AMBER
+        "cancelled" => VEIN
+        _ => ASH
+    }
+}
+
+/// Active workers and units in use from `tick` until the next change.
+@derive(Copy)
+pub struct Level { tick: u64, workers: u64, units: u64 }
+
+pub fn levels(t: Trace) -> Vec<Level> {
+    let result: Vec<Level> = []
+    for e in t.events {
+        let n = result.len()
+        if n > 0 && result[n - 1].tick == e.tick { result.truncate(n - 1) }
+        result.push(Level { tick: e.tick, workers: e.active, units: e.units })
+    }
+    move result
+}
+
+pub fn heading(s: Viewer) -> str {
+    let r = s.readings[s.selected]
+    let opened = s.readings.len() - (if s.readings[s.readings.len() - 1].base.is_some() { 1 } else { 0 })
+    let name = if r.base is .Some(b) { "What-if on run ${b + 1}" } else { "Run ${s.selected + 1}/$opened" }
+    "$name   seed ${r.trace.flow.seed}   event ${s.cursor + 1}/${r.trace.events.len()}   simulated"
+}
+
+pub fn event_line(s: Viewer) -> str {
+    let t = s.readings[s.selected].trace
+    let e = t.events[s.cursor]
+    "t+${e.tick}   ${t.flow.tasks[e.task].id} #${e.attempt}   ${e.state}"
+}
+
+pub fn details(s: Viewer) -> Vec<str> {
+    let t = s.readings[s.selected].trace
+    let e = t.events[s.cursor]
+    let j = t.flow.tasks[e.task]
+    [
+        "workers ${e.active}   units ${e.units}   spent ${e.spent}",
+        "duration ${j.ticks}   timeout ${j.timeout}   retries ${j.retries}   failure ${j.fail_pct}%",
+        "per attempt   units ${j.units}   cost ${j.cost}"
+    ]
+}
+
+/// Why the event at the cursor happened.
+pub fn diagnosis(s: Viewer) -> str {
+    let r = s.readings[s.selected]
+    let t = r.trace
+    let e = t.events[s.cursor]
+    let j = t.flow.tasks[e.task]
+    match e.state {
+        "start" => {
+            for one in r.study.spans {
+                if one.task == e.task && one.attempt == e.attempt { return "Start: ${reason(t, r.study, one)}" }
+            }
+            "Start"
+        }
+        "failure" => "Injected failure: draw ${sample(t.flow.seed, e.task, e.attempt)} below threshold ${j.fail_pct}"
+        "timeout" => "Deadline exceeded: ${j.ticks} ticks needed, ${j.timeout} allowed"
+        "budget" => "Budget exhausted: ${t.flow.budget - e.spent} remaining"
+        "blocked" => {
+            for k in 0..s.cursor {
+                let prior = t.events[k]
+                let dep = t.flow.tasks[prior.task]
+                if !j.deps.contains(dep.id) { continue }
+                if prior.state == "budget" || prior.state == "blocked" ||
+                    ((prior.state == "timeout" || prior.state == "failure") && prior.attempt > dep.retries) {
+                    return "Blocked by ${dep.id}: ${prior.state}"
+                }
+            }
+            "Dependency failed"
+        }
+        "cancelled" => "Workflow cancelled at tick ${e.tick}"
+        "retry" => "Attempt ${e.attempt + 1} queued"
+        _ => "Budget remaining ${t.flow.budget - e.spent} of ${t.flow.budget}"
+    }
+}
+
+/// The limits a what-if changed, or an empty string on an opened run.
+pub fn changes(s: Viewer) -> str {
+    let r = s.readings[s.selected]
+    let .Some(b) = r.base else { return "" }
+    let old = s.readings[b]
+    let was = old.trace.flow
+    let now = r.trace.flow
+    let parts: Vec<str> = []
+    if was.workers != now.workers { parts.push("workers ${was.workers} to ${now.workers}") }
+    if was.capacity != now.capacity { parts.push("units ${was.capacity} to ${now.capacity}") }
+    if was.seed != now.seed { parts.push("seed ${was.seed} to ${now.seed}") }
+    if old.study.finish != r.study.finish { parts.push("finish t+${old.study.finish} to t+${r.study.finish}") }
+    if old.study.spent != r.study.spent { parts.push("cost ${old.study.spent} to ${r.study.spent}") }
+    std.text.join(parts, "   ")
+}
+
+pub fn fate_summary(s: Viewer) -> str {
+    let r = s.readings[s.selected]
+    let o = odds(r.trace.flow, r.fates)
+    if o.passed == 0 { return "0 of 100 fates pass with this pool" }
+    "${o.passed} of 100 fates pass   median t+${o.median}   p95 t+${o.p95}"
+}
+
+/// The last eight deciding attempts, each with its ticks.
+pub fn chain_text(s: Viewer) -> str {
+    let r = s.readings[s.selected]
+    let parts: Vec<str> = []
+    let n = r.study.chain.len()
+    let hidden = n.saturating_sub(8)
+    if hidden > 0 { parts.push("$hidden earlier") }
+    for i in hidden..n {
+        let one = r.study.spans[r.study.chain[i]]
+        parts.push("${attempt_name(r.trace, one)} (${one.end - one.start})")
+    }
+    std.text.join(parts, " > ")
+}

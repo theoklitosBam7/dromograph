@@ -1,0 +1,47 @@
+namespace dromograph
+
+// Normalize only known event categories. Never echo arbitrary payloads.
+priv fn category(kind: str, root: std.json.DocNode) -> str {
+    let .Some(tag) = root.get("type") else { return "unknown" }
+    let name = tag.as_str().unwrap_or("")
+    if kind == "pi" {
+        if name == "session" { return "session" }
+        if name != "message" { return "unknown" }
+        let .Some(msg) = root.get("message") else { return "unknown" }
+        let .Some(role) = msg.get("role") else { return "unknown" }
+        match role.as_str().unwrap_or("") {
+            "user" => "user"
+            "assistant" => "assistant"
+            "toolResult" => {
+                if msg.get("isError") is .Some(flag) {
+                    if flag.encode() == "true" { return "tool failure" }
+                }
+                "tool result"
+            }
+            _ => "unknown"
+        }
+    } else {
+        if name == "session_meta" { return "session" }
+        if name != "response_item" { return "unknown" }
+        let .Some(payload) = root.get("payload") else { return "unknown" }
+        let .Some(item) = payload.get("type") else { return "unknown" }
+        match item.as_str().unwrap_or("") {
+            "function_call" => "tool call"
+            "function_call_output" => "tool result"
+            "message" => "message"
+            _ => "unknown"
+        }
+    }
+}
+
+pub fn inspect(kind: str, raw: str) -> str fails { std.json.Bad } {
+    let result = ""
+    let i: u64 = 0
+    for row in raw.lines() {
+        if row.trim().is_empty() { continue }
+        let doc = std.json.Doc.parse(row)?
+        i += 1
+        result.push("$kind  $i  ${category(kind, doc.root())}\n")
+    }
+    move result
+}

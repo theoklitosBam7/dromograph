@@ -1,0 +1,22 @@
+namespace dromograph
+
+// In a trusted directory, link(2) publishes a complete inode without replacing
+// any destination entry. The sentinel only coordinates cooperating writers.
+priv fn stage(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp = "$path.dromograph-part"
+    let fd = std.os.open(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384)?
+    defer { std.os.unlink(tmp) ?? () }
+    let written = try std.os.write_all(fd, bytes)
+    std.os.close(move fd)?
+    if written is .Err(e) { fail e }
+    std.os.link(tmp, path)?
+}
+
+pub fn publish(path: str, t: Trace) -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(guard) = std.sys.Fs.try_lock_path(path)? else { return false }
+    defer std.sys.Fs.Lock.release(move guard)
+    match try stage(path, std.bytes.of_str(std.json.encode(t))) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}

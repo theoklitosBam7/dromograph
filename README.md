@@ -1,0 +1,257 @@
+# Dromograph
+
+Dromograph simulates a workflow and answers three questions about it: why the run took this long, what changes if you resize the worker pool, and how often the plan succeeds. A workflow is a JSON file of tasks with dependencies, durations, costs and failure rates.
+
+Everything is simulated. Dromograph never runs a command, an agent or a network request for a workflow.
+
+It is written in [Blood](https://github.com/anomalyco/blood/tree/v0.0.23) and is also a showcase for the language. One executable holds the command line, a terminal viewer, a native macOS window and an MCP server. The name comes from an instrument that records blood circulation.
+
+## Try it on Apple Silicon
+
+You need macOS 15 or later on Apple Silicon, Xcode Command Line Tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). The first `blood pkg fetch` needs internet access. The built program works offline. Python 3 is needed only for the smoke tests and the MCP example.
+
+From the repository root:
+
+```sh
+blood --version
+blood pkg fetch
+blood build
+./dromograph gui examples/release.json      # native window; close it to continue
+./dromograph tui examples/release.json      # terminal; press q to leave
+./dromograph explain examples/release.json
+./dromograph fates examples/release.json
+```
+
+`examples/release.json` is a release pipeline with a deadline at tick 40. It passes with its own seed, 7, but fails for 46 of the 100 possible seeds. In either viewer, go to the next failing seed, which is 37, then raise the units from 6 to 7. That seed now passes at tick 39.
+
+## Commands
+
+`FLOW` is a workflow file, `TRACE` is a saved run and `RUN` is either one.
+
+| Command | Result |
+| --- | --- |
+| `run FLOW [TRACE]` | Prints the events. With a second path, also saves a trace to that new file |
+| `explain RUN` | Prints the attempts that decided the finish time, and why each one started when it did |
+| `fates RUN` | Prints pass counts and finish times for each pool size it tries |
+| `tui RUN...` | Opens one or more runs in the terminal viewer |
+| `gui RUN...` | Opens one or more runs in the macOS window |
+| `replay TRACE` | Checks a trace and prints its events |
+| `diagram RUN` | Writes a sequence diagram to stdout as SVG |
+| `mcp` | Serves the [MCP tools](#mcp-tools) on stdin and stdout |
+| `pi FILE`, `codex FILE` | Lists [event categories](#session-inspection) from a session file |
+
+Exit status 0 means the command worked, even if the simulated workflow failed. Status 2 means bad usage, an unreadable or invalid file, a trace that does not replay, or a diagram over its limits. `tui` returns 1 if its input or output is not a terminal, or if a terminal error stops it. `mcp` returns 1 if the server fails.
+
+Error messages go to stderr, so redirected output never contains them. `fates` also writes its elapsed time to stderr.
+
+## Viewing runs
+
+Both viewers draw one lane per task on the simulated clock:
+
+- A heavy line is an attempt that decided the finish time. The window joins these attempts into one trace from tick 0 to the end.
+- A thin line is an attempt that did not affect the finish time.
+- An amber dotted line is time a task was ready but had to wait for a worker or units.
+- Red marks a failure, amber a timeout and blue a cancellation. The terminal also ends these attempts with `✗`, `!` and `/`, so it stays readable with `NO_COLOR`.
+- Attempts that start after the playhead are dimmed.
+
+Changing the workers, units or seed simulates the workflow again as a what-if, on the same time scale as the opened run. The opened run never changes, and a new what-if replaces the last one. What-ifs are not saved. To keep one, copy its numbers into the workflow file.
+
+| Action | Terminal | Window |
+| --- | --- | --- |
+| Play or pause | `space` | Play, or space |
+| Step back or forward | `h` `l`, or left and right arrows | Previous and Next, or left and right arrows |
+| Go to the start or end | `g` `G` | Start and End, or the Home and End keys |
+| Go to any tick | | Click or drag on the chart |
+| Workers up or down | `w` `W` | + and − |
+| Units up or down | `c` `C` | + and − |
+| Seed up or down | `s` `S` | + and − |
+| Next failing seed | `n` | Show the next failure |
+| Fates and pool sizes | `f`, then click a seed or a size | Always shown; click a seed or a size |
+| Undo the what-if | `0` | Undo changes |
+| Next run, including the what-if | `r` | Switch run |
+| Quit | `q` | Close the window |
+
+Units move to the next capacity that `fates` tries, which can be more than one unit away.
+
+The terminal needs at least 80×24. If the tasks do not fit, the lanes follow the task at the cursor.
+
+## Fates
+
+A fate is the outcome of one seed. The failure draw uses the seed modulo 100, so 100 seeds cover every history a workflow can have. `fates` runs all of them for each pool size it tries.
+
+It finds the most workers and units the workflow uses when neither is limited. It then tries up to eight evenly spaced values of each, plus the current ones. Small workflows get every size in that range. Larger ones get a sample, so a size between two rows can be better than the reported best.
+
+The best pool has the most passing fates, then the earliest p95 finish, then the fewest workers, then the fewest units. Finish times cover passing fates only, so compare them between sizes with similar pass counts.
+
+Pass counts are exact for the simulated model. They do not predict real workers, whose failures do not follow this draw.
+
+On a 10-core Apple Silicon Mac, the 4,000 simulations for `examples/release.json` take about 1 ms, or 4 ms with `BLOOD_THREADS=1`. The output is identical.
+
+## Workflow semantics
+
+[The demo](examples/demo.json) is a small complete workflow. Every field is required, unknown fields are rejected, and numbers are unsigned integers.
+
+| Workflow field | Meaning |
+| --- | --- |
+| `seed` | Selects the failure draws |
+| `workers` | Most attempts that can run at once; at least 1 |
+| `capacity` | Most units that running attempts can use together; at least 1 |
+| `budget` | Most that all attempts can cost together |
+| `cancel` | Tick at which the run is cancelled; 0 means never |
+| `tasks` | 1 to 128 tasks; when several are ready, the first in the file starts first |
+
+| Task field | Meaning |
+| --- | --- |
+| `id` | Unique name of 1 to 32 printable ASCII characters, without spaces |
+| `deps` | IDs of the tasks that must succeed first, without repeats or cycles |
+| `ticks` | Duration of an attempt, 1 to 1,000,000 |
+| `timeout` | Longest an attempt can run; at least 1 |
+| `units` | Units an attempt uses, from 1 to `capacity` |
+| `cost` | Charge for each attempt; can be 0 |
+| `retries` | Extra attempts after a failure or timeout, 0 to 16 |
+| `fail_pct` | Failure threshold, 0 to 100 |
+
+- **Timeouts:** an attempt times out when `ticks` is greater than `timeout`. If they are equal, it can still pass.
+- **Failures:** an attempt fails if its draw is below `fail_pct`. The draw is (seed mod 100 + 7 × task position + 41 × earlier attempts) mod 100, with positions counted from 0. Draws are correlated by design.
+- **Retries:** a failed attempt is queued again at once, but it can still wait for a worker or units.
+- **Budget:** each attempt is charged when it starts, with no refunds. A task that is ready but costs more than the remaining budget fails.
+- **Failed tasks:** a task that fails for good blocks every task that depends on it. Independent tasks continue.
+- **Cancellation:** it happens before any attempt that would finish on the same tick.
+
+In the demo, `test` and `lint` start together at tick 2. `test` fails at tick 6 with draw 49, passes on its second attempt, and `ship` finishes at tick 11 with 13 spent. Set `cancel` to 3 to interrupt both workers.
+
+## Trace output policy
+
+To save a trace and check it later:
+
+```sh
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dromograph.XXXXXX")
+./dromograph run examples/demo.json "$RUN_DIR/demo.json"
+./dromograph replay "$RUN_DIR/demo.json"
+```
+
+A trace holds the workflow and its events. Replay simulates the workflow again and compares every event. This detects changes, but it does not prove who wrote the file.
+
+Choose a new path each time, outside temporary storage if you want to keep the trace. Dromograph refuses any path that exists, including symlinks and other names for the input file. It writes the trace to a staging file that only you can read, then publishes it with a hard link, so readers never see a partial trace. The filesystem must support hard links.
+
+For a trace named `NAME`, you can find two other files beside it:
+
+- `.NAME.lock` coordinates writers and stays after the run. Leave it in place. The lock does not recognize two names for the same path.
+- `NAME.dromograph-part` is the staging file. It remains only if a run was interrupted, and it blocks new traces with that name. Choose another name, or delete it when no run is writing.
+
+Use a directory you trust. This does not protect against hostile changes to the directory, or guarantee that a trace survives a power loss.
+
+Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keeps its state in the user cache, so the warning is harmless.
+
+## MCP tools
+
+`./dromograph mcp` serves newline-delimited JSON-RPC on stdin and stdout. It opens no network connection and reads or writes no files. All data is passed inline.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `validate` | A workflow | Whether the workflow is valid |
+| `simulate` | A workflow | The complete trace |
+| `explain` | A workflow | The attempts that decided the finish time, with reasons |
+| `forecast` | A workflow | Pass counts and finish times for each pool size tried, the best size, and the seeds that fail now |
+| `replay` | A trace | Whether the trace replays |
+
+The workflow or trace object is the arguments object itself. Results contain `structuredContent` and the same data as JSON text.
+
+The limits are 131,072 bytes per input line and 32 tasks. `simulate`, `explain` and `replay` accept up to 256 events, and `simulate` returns up to 48,000 bytes of trace.
+
+The server supports clients that use the 2025-06-18 and 2025-11-25 handshakes, and stateless 2026-07-28 requests. To add it to a client, set the command to the absolute path of the executable and the arguments to `["mcp"]`. You can also try it without a client:
+
+```sh
+python3 - <<'PY' | ./dromograph mcp
+import json
+from pathlib import Path
+
+messages = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "demo", "version": "1"}}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "simulate", "arguments": json.loads(Path("examples/demo.json").read_text())}},
+]
+for message in messages:
+    print(json.dumps(message))
+PY
+```
+
+Response 3 holds the trace in `result.structuredContent`. [The smoke test](tests/smoke.py) has requests for every tool.
+
+## SVG export
+
+```sh
+./dromograph diagram examples/demo.json > demo.svg
+```
+
+The shell replaces an existing `demo.svg`, so choose a new name to keep the old one. The limits are 24 tasks and 256 events. Each task has a numbered lane. Punctuation in task names becomes an underscore, except for hyphens.
+
+## Session inspection
+
+```sh
+./dromograph pi examples/pi.jsonl
+./dromograph codex examples/codex.jsonl
+```
+
+These commands print the position and category of each record in a Pi or Codex session file, and never its content. Records they do not recognize appear as `unknown`. Sessions have no scheduling data, so they cannot be simulated or replayed. Use synthetic or sanitized files only. Dromograph never searches for session directories.
+
+## How it is built
+
+The source is in `src/`, with the Blood tests beside it. The smoke tests are in `tests/`.
+
+| File | Role |
+| --- | --- |
+| `main.blood` | Commands and exit status |
+| `model.blood` | Workflow and event types, and validation |
+| `engine.blood` | The scheduler and the failure draw |
+| `trace.blood` | The version 1 trace format and replay |
+| `publish.blood` | Safe trace writes |
+| `insight.blood` | Attempts, waits and the chain that decided the finish time |
+| `fates.blood` | The sweep over seeds and pool sizes |
+| `viewer.blood` | State, what-ifs, playback, wording and colors for both viewers |
+| `terminal.blood`, `desktop.blood` | Layout and input for each viewer |
+| `diagram.blood`, `protocol.blood`, `imports.blood` | SVG export, MCP tools and session inspection |
+
+The scheduler moves a virtual clock to the next completion, timeout or cancellation, so results do not depend on the speed of the computer. It evaluates attempts that end together through Blood's `Tasks` effect, then commits their results in file order.
+
+The sweep gives each thread a pool size and runs the same scheduler inline there, using Blood's deterministic `Tasks` layer. This is why threaded and single-threaded output match.
+
+## Checks
+
+```sh
+blood test
+blood check
+blood lint
+blood build
+python3 tests/smoke.py
+```
+
+Build before the smoke tests, because they run the built program.
+
+## Implementation and evidence
+
+| Evidence | What it covers |
+| --- | --- |
+| 200 sampled histories | Order, attempts, retries, capacity, budget, cancellation and final states of a three-task workflow |
+| 128 enumerated inputs | The same rules for every input in a 7-bit set of three-task workflows |
+| An 11-state abstract model | Both completion orders and cancellation around a task with two dependencies |
+| 400 sampled histories | The deciding chain covers every tick from zero to the finish |
+| 200 sampled histories | A seed and the same seed plus a multiple of 100 give the same events |
+| Odds worked out by hand | Pass counts, median and p95 for one workflow |
+| Threaded and inline sweeps | Identical results for one workflow |
+| Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout |
+| Smoke tests | Trace files with six competing writers, MCP requests and limits, reports, SVG export, errors on stderr with an empty stdout, and the terminal viewer when its pseudo-terminal closes |
+
+These tests do not prove the scheduler correct for every workflow. The abstract model checks its own rules, not the scheduler code. No automated test sends input to the live window or to a real terminal.
+
+## Limits
+
+This is an experimental tool. Blood is pre-alpha, with known ownership gaps and unaudited TLS and cryptography, so use small local files that you trust.
+
+## License
+
+[MIT](LICENSE)

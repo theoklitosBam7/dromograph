@@ -1,0 +1,289 @@
+namespace dromograph
+
+priv fn pen(color: u32, bold: bool = false) -> tui.Style {
+    tui.Style { foreground: tui.Color.hex(color), bold }
+}
+
+priv fn inked(color: u32, bold: bool = false) -> tui.TextOptions {
+    tui.TextOptions { foreground: tui.Color.hex(color), bold }
+}
+
+/// One character of a lane. Shapes repeat what color says, so the chart also
+/// reads in monochrome.
+@derive(Copy, Eq)
+priv enum Mark { Blank, Playhead, Waiting, Running, Ended }
+
+@derive(Copy, Eq)
+priv struct Cell { mark: Mark, ending: Ending = .Passed, critical: bool = false, future: bool = false }
+
+priv fn lane(s: Viewer, task: u64, columns: u64) -> Vec<Cell> {
+    let r = s.readings[s.selected]
+    let scale = horizon(s)
+    let now = now_tick(s)
+    let cells = Vec.filled<Cell>(columns, Cell { mark: .Blank })
+    cells[std.num.min(now * columns / scale, columns - 1)] = Cell { mark: .Playhead }
+    for one in r.study.spans {
+        if one.task != task { continue }
+        let from = std.num.min(one.start * columns / scale, columns - 1)
+        let to = std.num.max(std.num.min(one.end * columns / scale, columns), from + 1)
+        for c in one.ready * columns / scale..from {
+            cells[c] = Cell { mark: .Waiting, future: one.ready > now }
+        }
+        for c in from..to {
+            let ended = c + 1 == to && !(one.ending is .Passed)
+            cells[c] = Cell { mark: if ended { .Ended } else { .Running }, ending: one.ending,
+                critical: one.critical, future: c * scale / columns > now || one.start > now || ended && one.end > now }
+        }
+    }
+    move cells
+}
+
+priv fn glyph(c: Cell) -> str {
+    match c.mark {
+        .Blank => " "
+        .Playhead => "│"
+        .Waiting => "┄"
+        .Running => if c.critical { "━" } else { "─" }
+        .Ended => match c.ending { .Passed => "━", .Failed => "✗", .TimedOut => "!", .Cancelled => "/" }
+    }
+}
+
+priv fn cell_style(c: Cell) -> tui.Style {
+    if c.future { return pen(FAINT) }
+    match c.mark {
+        .Blank => pen(ASH)
+        .Playhead => pen(VEIN)
+        .Waiting => pen(AMBER)
+        .Running => pen(if c.critical { BONE } else { ASH }, c.critical)
+        .Ended => pen(ending_color(c.ending, c.critical), true)
+    }
+}
+
+// Neighbouring equal cells share one span.
+priv fn draw_cells(mut v: tui.View<Nav>, cells: Vec<Cell>) {
+    let i: u64 = 0
+    while i < cells.len() {
+        let text = ""
+        let first = cells[i]
+        while i < cells.len() && cells[i] == first {
+            text.push(glyph(first))
+            i += 1
+        }
+        v.span(text, cell_style(first))
+    }
+}
+
+// The peak in each column, so that short bursts stay visible.
+priv fn wave(all: Vec<Level>, columns: u64, scale: u64, limit: u64, workers: bool) -> str {
+    let bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let result = ""
+    for c in 0..columns {
+        let from = c * scale / columns
+        let to = std.num.max((c + 1) * scale / columns, from + 1)
+        let peak: u64 = 0
+        for i in 0..all.len() {
+            let ends = if i + 1 < all.len() { all[i + 1].tick } else { all[i].tick }
+            if all[i].tick < to && ends > from {
+                peak = std.num.max(peak, if workers { all[i].workers } else { all[i].units })
+            }
+        }
+        // Capacities may be huge, so scale without multiplying them.
+        let step = std.num.max(limit / 8 + (if limit % 8 > 0 { 1 } else { 0 }), 1)
+        let level = if limit < 8 { peak * 8 / limit } else { (peak + step - 1) / step }
+        result.push(if peak == 0 { " " } else { bars[std.num.clamp(level, 1, 8) - 1] })
+    }
+    move result
+}
+
+priv fn fit(text: str, width: u64) -> str {
+    let result = ""
+    result.push(text[0..std.num.min(text.len(), width)])
+    while result.len() < width { result.push(" ") }
+    move result
+}
+
+priv fn draw_chart(s: Viewer, mut v: tui.View<Nav>, width: u64, rows: u64) {
+    let r = s.readings[s.selected]
+    let f = r.trace.flow
+    let gutter: u64 = 8
+    for j in f.tasks { gutter = std.num.max(gutter, std.num.min(j.id.len(), 16)) }
+    gutter += 1
+    let columns = width.saturating_sub(gutter + 10)
+    if columns < 8 { return }
+    let scale = horizon(s)
+    let all = levels(r.trace)
+    let now = r.trace.events[s.cursor]
+    v.rich() { mut v =>
+        v.span(fit("workers", gutter), pen(ASH))
+        v.span(wave(all, columns, scale, f.workers, true), pen(BONE))
+        v.span(" ${now.active}/${f.workers}", pen(ASH))
+    }
+    v.rich() { mut v =>
+        v.span(fit("units", gutter), pen(ASH))
+        v.span(wave(all, columns, scale, f.capacity, false), pen(BONE))
+        v.span(" ${now.units}/${f.capacity}", pen(ASH))
+    }
+    let head = std.num.min(now_tick(s) * columns / scale, columns - 1)
+    let label = "t+${now_tick(s)}"
+    let end = "t+$scale"
+    let ruler = ""
+    for _ in 0..std.num.min(head, columns.saturating_sub(label.len())) { ruler.push(" ") }
+    ruler.push(label)
+    v.rich() { mut v =>
+        v.span(fit("", gutter), pen(ASH))
+        v.span(ruler, pen(VEIN, true))
+        if ruler.len() + end.len() < columns { v.span(pad(end, columns - ruler.len()), pen(FAINT)) }
+    }
+    let (first, last) = visible_tasks(s, rows)
+    let current = r.trace.events[s.cursor].task
+    for i in first..last {
+        let state = status(s, i)
+        v.rich() { mut v =>
+            v.span(fit(f.tasks[i].id, gutter), pen(if i == current { BONE } else { ASH }, i == current))
+            draw_cells(mut v, lane(s, i, columns))
+            v.span(" $state", pen(status_color(state)))
+        }
+    }
+    if last - first < f.tasks.len() {
+        v.text("tasks ${first + 1} to $last of ${f.tasks.len()}", inked(ASH))
+    }
+}
+
+priv fn draw_fates(s: Viewer, mut v: tui.View<Nav>) {
+    let r = s.readings[s.selected]
+    let f = r.trace.flow
+    v.row(tui.Box { gap: 4 }) { mut v =>
+        v.col() { mut v =>
+            v.text("Fates by seed", inked(ASH))
+            for row in 0..10 {
+                v.row() { mut v =>
+                    v.text(pad("${row * 10}", 2), inked(FAINT))
+                    for column in 0..10 {
+                        let seed = row * 10 + column
+                        let passed = r.fates[seed].passed
+                        let here = f.seed % FATES == seed
+                        v.text(if passed { " ━" } else { " ✗" }, tui.TextOptions {
+                            foreground: tui.Color.hex(if here { VEIN } else if passed { ASH } else { ARTERY }), bold: here, reverse: here })
+                        v.on_click(.Seed { seed })
+                    }
+                }
+            }
+        }
+        if s.atlas is .Some(a) {
+            let wide = v.width().to_u64() >= 60 + 10 * a.workers.len()
+            if wide || passes_differ(a) { draw_pools(a, f, false, mut v) }
+            if wide || !passes_differ(a) { draw_pools(a, f, true, mut v) }
+        }
+    }
+}
+
+priv fn draw_pools(a: Atlas, f: Flow, finish: bool, mut v: tui.View<Nav>) {
+    let columns = a.workers.len()
+    v.col() { mut v =>
+        v.text(if finish { "Finish tick at p95" } else { "Passing fates by pool size" }, inked(ASH))
+        v.row() { mut v =>
+            v.text("units\\workers", inked(FAINT))
+            for w in a.workers { v.text(pad("$w", 5), inked(ASH)) }
+        }
+        for row in 0..a.capacities.len() {
+            v.row() { mut v =>
+                v.text(pad("${a.capacities[row]}", 13), inked(ASH))
+                for column in 0..columns {
+                    let at = row * columns + column
+                    let o = a.cells[at]
+                    let here = o.workers == f.workers && o.capacity == f.capacity
+                    let value = if !finish { "${o.passed}" } else if o.passed == 0 { "-" } else { "${o.p95}" }
+                    v.text(pad("$value${if at == a.best { "*" } else { " " }}", 5), tui.TextOptions {
+                        foreground: tui.Color.hex(if here { VEIN } else { odds_color(o.passed) }), bold: at == a.best || here, reverse: here })
+                    v.on_click(.Pool { workers: o.workers, capacity: o.capacity })
+                }
+            }
+        }
+        let best = a.cells[a.best]
+        v.text("* best: ${best.workers} workers, ${best.capacity} units", inked(BONE))
+    }
+}
+
+pub fn odds_color(passed: u64) -> u32 {
+    if passed >= 90 { BONE } else if passed >= 50 { ASH } else if passed > 0 { AMBER } else { ARTERY }
+}
+
+pub fn draw_terminal(s: Viewer, mut v: tui.View<Nav>) {
+    let width = v.width().to_u64().saturating_sub(2)
+    let height = v.height().to_u64()
+    let r = s.readings[s.selected]
+    let limits = "workers ${r.trace.flow.workers}   units ${r.trace.flow.capacity}   seed ${r.trace.flow.seed}"
+    v.col(tui.Box { padding: .x(1), background: tui.Color.hex(SOOT), width: .Fill, height: .Fill }) { mut v =>
+        v.rich() { mut v =>
+            v.span("DROMOGRAPH   ", pen(ARTERY, true))
+            v.span(heading(s), pen(ASH))
+        }
+        v.rich() { mut v =>
+            v.span(headline(r.trace, r.study), pen(if r.study.passed { BONE } else { ARTERY }, true))
+            v.span("   floor ${r.study.floor}   cost ${r.study.spent}   wasted ${r.study.wasted}", pen(ASH))
+        }
+        v.text(if r.base.is_some() { changes(s) } else { " " }, inked(VEIN))
+        if s.show_fates {
+            draw_fates(s, mut v)
+            v.text(" ")
+            v.text(limits, inked(BONE))
+        } else {
+            draw_chart(s, mut v, width, std.num.max(height.saturating_sub(19), 3))
+            v.text(" ")
+            v.text_untrusted(event_line(s), inked(BONE, true))
+            v.text_untrusted(diagnosis(s), inked(BONE))
+            for info in details(s) { v.text_untrusted(info, inked(ASH)) }
+            v.row() { mut v =>
+                v.box(tui.Box { min_width: 13 }) { mut v => v.text("decided by", inked(ASH)) }
+                v.text_untrusted(chain_text(s), tui.TextOptions { foreground: tui.Color.hex(BONE), cut: .Left })
+            }
+        }
+        v.text(fate_summary(s), inked(ASH))
+        v.text(" ")
+        v.text("space play   h/l step   g/G ends   r next run   f fates   q quit", inked(ASH))
+        v.text("w/W workers   c/C units   s/S seed   n next failing fate   0 undo", inked(ASH))
+    }
+}
+
+pub fn key_action(ev: terminal.Event) -> Option<Nav> {
+    let keys: Vec<(u32, Nav)> = [
+        ('h', .Back), (terminal.KEY_LEFT, .Back), ('l', .Next), (terminal.KEY_RIGHT, .Next),
+        ('g', .First), ('G', .Last), ('r', .Switch), (' ', .Play), ('f', .Fates),
+        ('w', .MoreWorkers), ('W', .FewerWorkers), ('c', .MoreUnits), ('C', .FewerUnits),
+        ('s', .NextSeed), ('S', .PreviousSeed), ('n', .NextFailure), ('0', .Reset)
+    ]
+    for entry in keys {
+        if tui.matches_chord(tui.chord(entry.0, 0), ev) { return .Some(entry.1) }
+    }
+    .None
+}
+
+// The runtime redraws on a timer. A frame can be laid out more than once at the
+// same instant, so playback moves only when its deadline has passed.
+priv fn play(mut s: Viewer, now_ns: u64) needs { std.tasks.Tasks } {
+    if !s.playing || now_ns < s.due_ns { return }
+    if s.due_ns > 0 { navigate(mut s, .Beat { of: s.beat }) }
+    s.due_ns = now_ns + beat_ns(s)
+}
+
+pub fn dashboard(mut state: Viewer) -> u8 needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env } {
+    let config = tui.RunConfig { title: "Dromograph", tick_ms: 30 }
+    let rt = tui.Runtime.new<Nav>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Nav>(16)
+    defer std.sync.Channel.release(inbox)
+    let status = tui.run(mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => play(mut s, v.now()); draw_terminal(s, mut v) },
+        { mut s, move msg => navigate(mut s, msg); .Redraw },
+        { mut s, ev, _ =>
+            if tui.matches_chord(tui.chord('q', 0), ev) { .Quit }
+            else if key_action(ev) is .Some(msg) { navigate(mut s, msg); .Redraw }
+            else { .None }
+        })
+    if status == 0 { return 0 }
+    std.sys.Stdio.eprintln(if status == std.os.ENOTTY {
+        "tui needs a terminal for input and output. Use explain or fates for plain text."
+    } else { "The terminal viewer stopped after a terminal error (code $status)." })
+    1
+}

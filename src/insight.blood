@@ -1,0 +1,179 @@
+namespace dromograph
+
+/// How an attempt ended.
+@derive(Copy, Eq)
+pub enum Ending { Passed, Failed, TimedOut, Cancelled }
+
+/// What an attempt was waiting for just before it started.
+@derive(Copy, Eq)
+pub enum Cause { Nothing, Dependency, Retry, Workers, Capacity }
+
+/// One attempt on the simulated clock. It could have started at `ready` and did
+/// start at `start`. `after` is the attempt whose end let it start.
+@derive(Copy)
+pub struct Span {
+    task: u64, attempt: u64, ready: u64, start: u64, end: u64,
+    ending: Ending, cause: Cause, after: Option<u64>, critical: bool
+}
+
+/// `chain` lists the attempts that decided the finish time, in order. Each one
+/// starts exactly when the one before it ends. `floor` is the time the longest
+/// dependency path needs with one attempt per task and no resource limits.
+pub struct Study {
+    spans: Vec<Span>, chain: Vec<u64>,
+    finish: u64, floor: u64, spent: u64, wasted: u64, passed: bool
+}
+
+pub fn longest_path(f: Flow) -> u64 {
+    let deps = dependencies(f)
+    let ends = Vec.filled<u64>(f.tasks.len(), 0)
+    let longest: u64 = 0
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..f.tasks.len() {
+            let start: u64 = 0
+            for d in deps[i] {
+                if ends[d] > start { start = ends[d] }
+            }
+            let end = start + std.num.min(f.tasks[i].ticks, f.tasks[i].timeout)
+            if end > ends[i] {
+                ends[i] = end
+                changed = true
+            }
+            if end > longest { longest = end }
+        }
+    }
+    longest
+}
+
+// State is constant between ticks, so the last event before `tick` shows which
+// limit was full while the attempt waited.
+priv fn full_limit(t: Trace, before: u64, tick: u64) -> Cause {
+    let k = before
+    while k > 0 {
+        k -= 1
+        if t.events[k].tick < tick {
+            return if t.events[k].active >= t.flow.workers { .Workers } else { .Capacity }
+        }
+    }
+    .Capacity
+}
+
+priv fn begin(t: Trace, deps: Vec<u64>, spans: Vec<Span>, latest: Vec<Option<u64>>, at: u64) -> Span {
+    let e = t.events[at]
+    let ready: u64 = 0
+    let after: Option<u64> = .None
+    let cause: Cause = .Nothing
+    if latest[e.task] is .Some(previous) {
+        ready = spans[previous].end
+        after = .Some(previous)
+        cause = .Retry
+    } else {
+        for d in deps {
+            if latest[d] is .Some(s) {
+                if after.is_none() || spans[s].end > ready {
+                    ready = spans[s].end
+                    after = .Some(s)
+                    cause = .Dependency
+                }
+            }
+        }
+    }
+    if e.tick > ready {
+        cause = full_limit(t, at, e.tick)
+        // Resources only come back when an attempt ends on this tick.
+        for s in 0..spans.len() {
+            if spans[s].end == e.tick && spans[s].start < e.tick { after = .Some(s) }
+        }
+    }
+    Span { task: e.task, attempt: e.attempt, ready, start: e.tick, end: e.tick,
+        ending: .Cancelled, cause, after, critical: false }
+}
+
+pub fn study(t: Trace) -> Study {
+    let n = t.flow.tasks.len()
+    let deps = dependencies(t.flow)
+    let spans: Vec<Span> = []
+    let latest = Vec.filled<Option<u64>>(n, .None)
+    let passes: u64 = 0
+    let wasted: u64 = 0
+    for k in 0..t.events.len() {
+        let e = t.events[k]
+        if e.state == "start" {
+            let s = begin(t, deps[e.task], spans, latest, k)
+            latest[e.task] = .Some(spans.len())
+            spans.push(s)
+            continue
+        }
+        let ending: Ending = match e.state {
+            "success" => .Passed
+            "failure" => .Failed
+            "timeout" => .TimedOut
+            "cancelled" => .Cancelled
+            _ => continue
+        }
+        if ending is .Passed { passes += 1 }
+        let .Some(open) = latest[e.task] else { continue }
+        // Cancelling a queued retry must not reopen the attempt that failed.
+        if ending is .Cancelled && !(spans[open].ending is .Cancelled) { continue }
+        spans[open].end = e.tick
+        spans[open].ending = ending
+        if !(ending is .Passed) { wasted += t.flow.tasks[e.task].cost }
+    }
+    let chain: Vec<u64> = []
+    let link: Option<u64> = .None
+    for s in 0..spans.len() {
+        if link is .Some(best) {
+            if spans[s].end < spans[best].end { continue }
+        }
+        link = .Some(s)
+    }
+    while link is .Some(s) {
+        spans[s].critical = true
+        chain.push(s)
+        link = spans[s].after
+    }
+    chain.reverse()
+    let last = t.events[t.events.len() - 1]
+    Study { spans: move spans, chain: move chain, finish: last.tick, floor: longest_path(t.flow),
+        spent: last.spent, wasted, passed: passes == n }
+}
+
+pub fn ending_name(e: Ending) -> str {
+    match e { .Passed => "passed", .Failed => "failed", .TimedOut => "timed out", .Cancelled => "cancelled" }
+}
+
+pub fn attempt_name(t: Trace, s: Span) -> str { "${t.flow.tasks[s.task].id} #${s.attempt}" }
+
+/// Why the attempt started when it did.
+pub fn reason(t: Trace, all: Study, s: Span) -> str {
+    let .Some(before) = s.after else { return "started at once" }
+    let name = attempt_name(t, all.spans[before])
+    let waited = s.start - s.ready
+    match s.cause {
+        .Nothing => "started at once"
+        .Dependency => "needed $name"
+        .Retry => "retried after $name ${ending_name(all.spans[before].ending)}"
+        .Workers => "waited $waited for a worker, freed by $name"
+        .Capacity => "waited $waited for units, freed by $name"
+    }
+}
+
+pub fn headline(t: Trace, s: Study) -> str {
+    if s.passed { return "Every task passed by t+${s.finish}" }
+    let last = t.events[t.events.len() - 1]
+    if last.state == "cancelled" { return "Cancelled at t+${s.finish}" }
+    "Stopped at t+${s.finish} with tasks unfinished"
+}
+
+pub fn explanation(t: Trace, s: Study) -> str {
+    let result = "${headline(t, s)}\n"
+    result.push("The longest dependency path needs ${s.floor} ticks without failures or waiting.\n")
+    result.push("Attempts that did not pass cost ${s.wasted} of the ${s.spent} spent.\n\nWhat decided the finish time:\n")
+    for i in s.chain {
+        let one = s.spans[i]
+        result.push("  t+${one.start} to t+${one.end}   ${attempt_name(t, one)}   ${ending_name(one.ending)}   ${reason(t, s, one)}\n")
+    }
+    move result
+}

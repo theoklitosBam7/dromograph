@@ -1,0 +1,73 @@
+namespace dromograph
+
+priv fn job(id: str, ticks: u64, units: u64 = 1) -> Job {
+    Job { id: id.clone(), deps: [], ticks, units, cost: 1, timeout: 1000000, retries: 0, fail_pct: 0 }
+}
+
+priv fn traced(move f: Flow) -> Trace {
+    provide { std.tasks.Tasks.Deterministic } {
+        let events = simulate(f)
+        Trace { version: 1, flow: move f, events: move events }
+    }
+}
+
+// The chain must account for every tick from zero to the finish.
+priv fn accounts_for_every_tick(seed: u64) -> bool {
+    let t = traced(varied(seed))
+    let s = study(t)
+    if s.chain.is_empty() { return s.spans.is_empty() && s.finish == 0 }
+    let clock: u64 = 0
+    for i in s.chain {
+        let one = s.spans[i]
+        if one.start != clock || !one.critical { return false }
+        clock = one.end
+    }
+    for one in s.spans {
+        let waited = one.cause is .Workers | .Capacity
+        if one.ready > one.start || waited != (one.start > one.ready) { return false }
+        if one.after is .Some(before) {
+            if s.spans[before].end != one.start { return false }
+        } else if one.start != 0 { return false }
+    }
+    clock == s.finish && s.wasted <= s.spent && (!s.passed || s.finish >= s.floor)
+}
+
+test "the deciding chain covers the whole run" {
+    verify.property(seed: 7, trials: 400) { mut t => accounts_for_every_tick(t.draw<u64>()) }
+}
+
+test "a wait names the limit that was full and the attempt that freed it" {
+    let two = Flow { seed: 0, workers: 1, capacity: 9, budget: 9, cancel: 0, tasks: [job("a", 3), job("b", 2)] }
+    let t = traced(two.clone())
+    let s = study(t)
+    assert reason(t, s, s.spans[1]) == "waited 3 for a worker, freed by a #1"
+    two.workers = 2
+    two.capacity = 1
+    let narrow = traced(move two)
+    let n = study(narrow)
+    assert reason(narrow, n, n.spans[1]) == "waited 3 for units, freed by a #1"
+    assert n.finish == 5 && n.floor == 3
+}
+
+test "cancelling a queued retry keeps the failed attempt" {
+    let f = Flow { seed: 0, workers: 2, capacity: 2, budget: 100, cancel: 2, tasks: [
+        Job { deps: ["C"], ..job("A", 10, 2) },
+        Job { retries: 1, fail_pct: 100, ..job("B", 1) },
+        job("C", 1),
+        Job { deps: ["A"], ..job("D", 1) }
+    ] }
+    let s = study(traced(move f))
+    // B fails at 1 and is still queued when the run is cancelled at 2.
+    let b: Vec<Span> = []
+    for one in s.spans { if one.task == 1 { b.push(one) } }
+    assert b.len() == 1
+    assert b[0].ending is .Failed && b[0].end == 1
+    assert !s.passed && s.finish == 2
+}
+
+test "an exhausted budget leaves nothing on the clock" {
+    let t = traced(Flow { seed: 0, workers: 1, capacity: 1, budget: 0, cancel: 0, tasks: [job("a", 3)] })
+    let s = study(t)
+    assert s.chain.is_empty() && s.finish == 0 && !s.passed
+    assert explanation(t, s).contains("Stopped at t+0 with tasks unfinished")
+}

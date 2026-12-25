@@ -1,0 +1,289 @@
+namespace dromograph
+
+priv fn color(rgb: u32, alpha: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+/// Where the chart puts ticks and lanes, in points from its top left corner.
+@derive(Copy)
+priv struct Plot { left: f32, width: f32, scale: u64, lanes: f32, row: f32, first: u64, last: u64 }
+
+priv const GUTTER: f32 = 132.0
+priv const STATUS: f32 = 84.0
+priv const WAVES: f32 = 104.0
+priv const RAIL: f32 = 316.0
+priv const MARGIN: f32 = 24.0
+// The window has no title bar of its own, so leave room for its buttons.
+priv const TOP: f32 = 40.0
+priv const LANE_MIN: f32 = 20.0
+priv const LANE_MAX: f32 = 34.0
+
+priv fn Plot.x(p: Plot, tick: f32) -> f32 { p.left + p.width * tick / p.scale.to_f32() }
+
+priv fn plot_for(s: Viewer, width: f32, height: f32) -> Plot {
+    let room = std.num.max(height - WAVES - 12.0, LANE_MIN)
+    let n = s.readings[s.selected].trace.flow.tasks.len()
+    let fits: u64 = 1
+    while (fits + 1).to_f32() * LANE_MIN <= room && fits < n { fits += 1 }
+    let (first, last) = visible_tasks(s, fits)
+    let row = std.num.clamp(room / (last - first).to_f32(), LANE_MIN, LANE_MAX)
+    Plot { left: GUTTER, width: std.num.max(width - GUTTER - STATUS, 40.0), scale: horizon(s), lanes: WAVES, row, first, last }
+}
+
+priv fn mark(mut v: ui.View<Nav>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
+}
+
+priv fn note(mut v: ui.View<Nav>, text: str, x: f32, y: f32, w: f32, ink: ui.Color, align: ui.TextAlign = .Left) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y, w, 16.0), color: ink,
+        font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, align) })
+}
+
+// The distance between ruled ticks: 1, 2 or 5 times a power of ten.
+priv fn ruling(scale: u64) -> u64 {
+    let step: u64 = 1
+    loop {
+        if scale / step <= 12 { return step }
+        if scale / (step * 2) <= 12 { return step * 2 }
+        if scale / (step * 5) <= 12 { return step * 5 }
+        step *= 10
+    }
+}
+
+priv fn draw_wave(mut v: ui.View<Nav>, p: Plot, all: Vec<Level>, name: str, now: u64, limit: u64, top: f32, workers: bool) {
+    let height: f32 = 30.0
+    let floor = top + height
+    note(mut v, name, 0.0, top + 8.0, p.left - 12.0, color(ASH))
+    note(mut v, "$now/$limit", p.left + p.width + 12.0, top + 8.0, STATUS, color(BONE))
+    mark(mut v, p.left, floor, p.width, 1.0, color(RULE))
+    let previous = floor
+    for i in 0..all.len() {
+        let end = if i + 1 < all.len() { all[i + 1].tick } else { all[i].tick }
+        let used = if workers { all[i].workers } else { all[i].units }
+        let y = floor - height * (used.to_f64() / limit.to_f64()).to_f32()
+        let x = p.x(all[i].tick.to_f32())
+        let w = p.x(end.to_f32()) - x
+        mark(mut v, x, y, w, floor - y, color(BONE, 0.08))
+        mark(mut v, x, y, w, 1.5, color(BONE))
+        // The stylus never leaves the paper between two levels.
+        mark(mut v, x, std.num.min(y, previous), 1.5, (y - previous).abs() + 1.5, color(BONE))
+        previous = y
+    }
+}
+
+priv fn draw_lanes(s: Viewer, mut v: ui.View<Nav>, p: Plot) {
+    let r = s.readings[s.selected]
+    let current = r.trace.events[s.cursor].task
+    let now = now_tick(s)
+    for i in p.first..p.last {
+        let y = p.lanes + p.row * (i - p.first).to_f32()
+        if i == current { mark(mut v, 0.0 - 8.0, y, p.left + p.width + STATUS + 8.0, p.row, color(SMOKE), 4.0) }
+        let state = status(s, i)
+        let text = y + (p.row - 16.0) / 2.0
+        note(mut v, r.trace.flow.tasks[i].id, 0.0, text, p.left - 12.0, color(if i == current { BONE } else { ASH }))
+        note(mut v, state, p.left + p.width + 12.0, text, STATUS, color(status_color(state)))
+    }
+    for one in r.study.spans {
+        if one.task < p.first || one.task >= p.last { continue }
+        let y = p.lanes + p.row * (one.task - p.first).to_f32() + p.row / 2.0
+        let x = p.x(one.start.to_f32())
+        let w = std.num.max(p.x(one.end.to_f32()) - x, 2.0)
+        let ink = color(ending_color(one.ending, one.critical), if one.start > now { 0.28 } else { 1.0 })
+        // Dots mark time spent ready but waiting for a worker or units.
+        let dot = p.x(one.ready.to_f32()) + 3.0
+        while dot < x - 3.0 {
+            mark(mut v, dot, y - 1.0, 2.0, 2.0, color(AMBER, if one.ready > now { 0.28 } else { 1.0 }), 1.0)
+            dot += std.num.max(7.0, p.width / 100.0)
+        }
+        let thick: f32 = if one.critical { 7.0 } else { 3.0 }
+        mark(mut v, x, y - thick / 2.0, w, thick, ink, 1.5)
+        if !(one.ending is .Passed) { mark(mut v, x + w - 3.0, y - 9.0, 3.0, 18.0, ink, 1.0) }
+        if !one.critical { continue }
+        // Join the deciding attempts into one trace across the lanes.
+        if one.after is .Some(before) {
+            let from = r.study.spans[before].task
+            if from < p.first || from >= p.last || from == one.task { continue }
+            let other = p.lanes + p.row * (from - p.first).to_f32() + p.row / 2.0
+            mark(mut v, x - 0.75, std.num.min(y, other), 1.5, (y - other).abs(), color(BONE, if one.start > now { 0.28 } else { 0.8 }))
+        }
+    }
+}
+
+priv fn draw_paper(s: Viewer, mut v: ui.View<Nav>, width: f32, height: f32) {
+    let p = plot_for(s, width, height)
+    let r = s.readings[s.selected]
+    let head = p.x(v.spring("stylus", now_tick(s).to_f32(), ui.motion.SWIFT))
+    v.stack("paper", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        let bottom = p.lanes + p.row * (p.last - p.first).to_f32()
+        let step = ruling(p.scale)
+        for i in 0..=p.scale / step {
+            let x = p.x((i * step).to_f32())
+            mark(mut v, x, 18.0, 1.0, bottom - 18.0, color(RULE, 0.7))
+            note(mut v, "${i * step}", x - 20.0, 0.0, 40.0, color(ASH), .Center)
+        }
+        let all = levels(r.trace)
+        let e = r.trace.events[s.cursor]
+        draw_wave(mut v, p, all, "workers", e.active, r.trace.flow.workers, 20.0, true)
+        draw_wave(mut v, p, all, "units", e.units, r.trace.flow.capacity, 60.0, false)
+        draw_lanes(s, mut v, p)
+        mark(mut v, head - 1.0, 18.0, 2.0, bottom - 18.0, color(VEIN))
+        mark(mut v, head - 4.0, 14.0, 8.0, 8.0, color(VEIN), 4.0)
+        v.on_drag { ev =>
+            let ratio = std.num.clamp((ev.x - ev.rect.x - p.left) / p.width, 0.0, 1.0)
+            .Some(.Seek { tick: (ratio * p.scale.to_f32() + 0.5).to_u64() })
+        }
+        v.describe(0, "${headline(r.trace, r.study)}. ${event_line(s)}")
+    }
+}
+
+@derive(Copy)
+priv struct Looks { title: ui.StyleId, body: ui.StyleId, count: ui.StyleId, quiet: ui.StyleId, vein: ui.StyleId, key: ui.StyleId }
+
+priv fn stepper(mut v: ui.View<Nav>, looks: Looks, name: str, value: str, down: Nav, up: Nav) {
+    v.row(name, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("name", name, .Fixed(72.0), .Hug, looks.quiet)
+        v.button_box("less", "−", .Fixed(28.0), .Fixed(26.0), looks.key, down)
+        v.text_box("value", value, .Fixed(64.0), .Hug, looks.count)
+        v.button_box("more", "+", .Fixed(28.0), .Fixed(26.0), looks.key, up)
+    }
+}
+
+priv fn draw_seeds(s: Viewer, mut v: ui.View<Nav>) {
+    let r = s.readings[s.selected]
+    v.col("seeds", ui.Box { gap: 3.0 }) { mut v =>
+        for row in 0..5 {
+            v.row_ix(row, ui.Box { gap: 3.0 }) { mut v =>
+                for column in 0..20 {
+                    let seed = row * 20 + column
+                    let here = r.trace.flow.seed % FATES == seed
+                    let passed = r.fates[seed].passed
+                    let fill = if passed { color(BONE, 0.30) } else { color(ARTERY) }
+                    let look = v.style(ui.Style { bg: .Some(if here { color(VEIN) } else { fill }), hover_bg: .Some(color(VEIN, 0.7)), radius: 2.0 })
+                    v.rect("seed$column", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: look })
+                    v.on_click(.Seed { seed })
+                    v.describe(0, "Seed $seed ${if passed { "passes" } else { "fails" }}")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_map(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
+    let .Some(a) = s.atlas else { return }
+    let f = s.readings[s.selected].trace.flow
+    let columns = a.workers.len()
+    let by_passes = passes_differ(a)
+    v.text("pools", if by_passes { "Passing fates by pool size" } else { "Finish tick at p95 by pool size" }, looks.title)
+    v.text("axes", "workers across, units down", looks.quiet)
+    let small = v.style(ui.Style { color: .Some(color(ASH)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right) })
+    let across = v.style(ui.Style { color: .Some(color(ASH)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center) })
+    let cell = std.num.min((RAIL - 52.0) / columns.to_f32() - 2.0, 46.0)
+    v.col("map", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("workers", ui.Box { gap: 2.0 }) { mut v =>
+            v.text_box("corner", "", .Fixed(40.0), .Hug, small)
+            for w in a.workers { v.text_box("w$w", "$w", .Fixed(cell), .Hug, across) }
+        }
+        for row in 0..a.capacities.len() {
+            v.row_ix(row, ui.Box { gap: 2.0, align: .Center }) { mut v =>
+                v.text_box("units", "${a.capacities[row]}", .Fixed(40.0), .Hug, small)
+                for column in 0..columns {
+                    let at = row * columns + column
+                    let o = a.cells[at]
+                    let here = o.workers == f.workers && o.capacity == f.capacity
+                    let share = merit(a, o)
+                    let look = v.style(ui.Style {
+                        bg: .Some(ui.Color.mix_srgb(color(SMOKE), color(BONE), share * share * 0.85))
+                        color: .Some(color(if share > 0.75 { SOOT } else if o.passed == 0 { ARTERY } else { BONE }))
+                        border_w: if here || at == a.best { 2.0 } else { 0.0 }
+                        border: .Some(color(if here { VEIN } else { BONE }))
+                        font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Center)
+                        radius: 2.0, pad: ui.Insets.zero()
+                    })
+                    v.button_box("c$column", if by_passes { "${o.passed}" } else { "${o.p95}" }, .Fixed(cell), .Fixed(20.0), look, .Pool { workers: o.workers, capacity: o.capacity })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rail(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
+    let r = s.readings[s.selected]
+    let f = r.trace.flow
+    v.col("rail", ui.Box { w: .Fixed(RAIL), gap: 7.0 }) { mut v =>
+        v.text("change", "Change the pool", looks.title)
+        stepper(mut v, looks, "workers", "${f.workers}", .FewerWorkers, .MoreWorkers)
+        stepper(mut v, looks, "units", "${f.capacity}", .FewerUnits, .MoreUnits)
+        stepper(mut v, looks, "seed", "${f.seed}", .PreviousSeed, .NextSeed)
+        v.spacer("s1", .Fill, .Fixed(8.0))
+        v.text("fates", "All 100 fates", looks.title)
+        v.text("fatesum", fate_summary(s), looks.quiet)
+        draw_seeds(s, mut v)
+        if next_failure(s).is_some() { v.button_styled("failure", "Show the next failure", looks.key, .NextFailure) }
+        v.spacer("s2", .Fill, .Fixed(8.0))
+        draw_map(s, mut v, looks)
+    }
+}
+
+pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
+    let r = s.readings[s.selected]
+    let mono = ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+    let root = v.style(ui.Style { bg: .Some(color(SOOT)), pad: ui.Insets { left: MARGIN, top: TOP, right: MARGIN, bottom: MARGIN } })
+    let looks = Looks {
+        title: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(color(BONE)) })
+        body: v.style(ui.Style { font: mono, color: .Some(color(BONE)) })
+        count: v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, .Center), color: .Some(color(BONE)) })
+        quiet: v.style(ui.Style { font: mono, color: .Some(color(ASH)) })
+        vein: v.style(ui.Style { font: mono, color: .Some(color(VEIN)) })
+        key: v.style(ui.Style { bg: .Some(color(SMOKE)), hover_bg: .Some(color(RULE)), color: .Some(color(BONE)), radius: 4.0,
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM), pad: ui.Insets.xy(10.0, 5.0) })
+    }
+    let verdict = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(color(if r.study.passed { BONE } else { ARTERY })) })
+    let width = v.width() - 2.0 * MARGIN - RAIL - 32.0
+    let room = std.num.max(v.height() - TOP - MARGIN - 272.0, 160.0)
+    let paper = std.num.min(room, WAVES + 12.0 + LANE_MAX * r.trace.flow.tasks.len().to_f32())
+    v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
+        v.key(.Left, ui.Mods {}, .Back)
+        v.key(.Right, ui.Mods {}, .Next)
+        v.key(.Home, ui.Mods {}, .First)
+        v.key(.End, ui.Mods {}, .Last)
+        v.key(.Space, ui.Mods {}, .Play)
+        v.row("columns", ui.Box { h: .Fill, gap: 32.0 }) { mut v =>
+            v.col("main", ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
+                v.text("run", "Dromograph   ${heading(s)}", looks.quiet)
+                v.text("title", headline(r.trace, r.study), verdict)
+                v.describe_heading()
+                v.text("cost", "Longest dependency path ${r.study.floor} ticks   cost ${r.study.spent}   ${r.study.wasted} on attempts that did not pass", looks.quiet)
+                v.text("changes", if r.base.is_some() { changes(s) } else { " " }, looks.vein)
+                draw_paper(s, mut v, width, paper)
+                v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button_styled("play", if s.playing { "Pause" } else { "Play" }, looks.key, .Play)
+                    v.button_styled("first", "Start", looks.key, .First)
+                    v.button_styled("prev", "Previous", looks.key, .Back)
+                    v.button_styled("next", "Next", looks.key, .Next)
+                    v.button_styled("last", "End", looks.key, .Last)
+                    if r.base.is_some() { v.button_styled("reset", "Undo changes", looks.key, .Reset) }
+                    if s.readings.len() > 1 { v.button_styled("switch", "Switch run", looks.key, .Switch) }
+                }
+                v.text("event", event_line(s), looks.title)
+                v.text("diagnosis", diagnosis(s), looks.body)
+                let info = details(s)
+                for i in 0..info.len() { v.text("detail$i", info[i], looks.quiet) }
+                v.text("chain", "Decided by  ${chain_text(s)}", looks.body)
+            }
+            draw_rail(s, mut v, looks)
+        }
+    }
+}
+
+pub fn update_desktop(mut s: Viewer, move msg: Nav, mut cmds: ui.Cmds<Nav>) needs { std.tasks.Tasks } {
+    navigate(mut s, msg)
+    if s.playing && (msg is .Play || msg is .Beat { .. }) {
+        cmds.after(std.time.nanos(beat_ns(s)), .Beat { of: s.beat })
+    }
+    // The pool map is always on screen here.
+    ensure_atlas(mut s)
+}
+
+pub fn desktop(move s: Viewer) -> u8 needs { std.tasks.Tasks, ui.WindowHost } {
+    ensure_atlas(mut s)
+    ui.app.run("Dromograph", 1240.0, 800.0, move s, draw_desktop,
+        { mut s, move msg, mut cmds => update_desktop(mut s, msg, mut cmds) })
+}

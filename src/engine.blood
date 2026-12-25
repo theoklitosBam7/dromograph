@@ -1,0 +1,113 @@
+namespace dromograph
+
+@derive(Copy)
+priv enum Phase { Waiting, Running, Passed, Failed }
+
+@derive(Copy)
+priv struct Slot { phase: Phase, attempt: u64, due: u64 }
+
+@derive(Copy)
+priv struct Work { task: u64, attempt: u64, seed: u64, pct: u64 }
+
+pub fn sample(seed: u64, task: u64, attempt: u64) -> u64 {
+    (seed % 100 + 7 * task + 41 * (attempt - 1)) % 100
+}
+
+priv fn injected(w: Work) -> bool {
+    sample(w.seed, w.task, w.attempt) < w.pct
+}
+
+priv struct Run {
+    tick: u64, active: u64, units: u64, spent: u64,
+    slots: Vec<Slot>, events: Vec<Event>
+}
+
+priv fn record(mut r: Run, i: u64, state: str) {
+    r.events.push(Event { tick: r.tick, task: i, attempt: r.slots[i].attempt,
+        state: state.clone(), active: r.active, units: r.units, spent: r.spent })
+}
+
+// Only the scheduler commits transitions. Resolve simultaneous completions in file order.
+pub fn simulate(f: Flow) -> Vec<Event> needs { std.tasks.Tasks } {
+    let r = Run { tick: 0, active: 0, units: 0, spent: 0, slots: [], events: [] }
+    let n = f.tasks.len()
+    let deps = dependencies(f)
+    for _ in 0..n { r.slots.push(Slot { phase: .Waiting, attempt: 0, due: 0 }) }
+    loop {
+        if f.cancel > 0 && r.tick >= f.cancel {
+            for i in 0..n {
+                let p = r.slots[i].phase
+                if p is .Running {
+                    r.active -= 1
+                    r.units -= f.tasks[i].units
+                } else if !(p is .Waiting) { continue }
+                record(mut r, i, "cancelled")
+            }
+            break
+        }
+        let batch: Vec<Work> = []
+        for i in 0..n {
+            let s = r.slots[i]
+            if s.phase is .Running && s.due == r.tick {
+                batch.push(Work { task: i, attempt: s.attempt, seed: f.seed, pct: f.tasks[i].fail_pct })
+            }
+        }
+        if !batch.is_empty() {
+            let failed = std.tasks.par_map(batch, injected)
+            for k in 0..batch.len() {
+                let i = batch[k].task
+                let j = f.tasks[i]
+                let s = r.slots[i]
+                r.active -= 1
+                r.units -= j.units
+                if j.ticks > j.timeout || failed[k] {
+                    s.phase = .Failed
+                    if s.attempt <= j.retries { s.phase = .Waiting }
+                    record(mut r, i, if j.ticks > j.timeout { "timeout" } else { "failure" })
+                    if s.phase is .Waiting { record(mut r, i, "retry") }
+                } else {
+                    s.phase = .Passed
+                    record(mut r, i, "success")
+                }
+                r.slots[i] = s
+            }
+        }
+        let changed = false
+        for i in 0..n {
+            let s = r.slots[i]
+            if !(s.phase is .Waiting) { continue }
+            let j = f.tasks[i]
+            let blocked = false
+            let ready = true
+            for d in deps[i] {
+                let p = r.slots[d].phase
+                if p is .Failed { blocked = true }
+                if !(p is .Passed) { ready = false }
+            }
+            if !blocked && !ready { continue }
+            if blocked || j.cost > f.budget - r.spent {
+                s.phase = .Failed
+                record(mut r, i, if blocked { "blocked" } else { "budget" })
+                changed = true
+            } else {
+                if r.active >= f.workers || j.units > f.capacity - r.units { continue }
+                r.active += 1
+                r.units += j.units
+                r.spent += j.cost
+                s.phase = .Running
+                s.attempt += 1
+                s.due = r.tick + if j.ticks < j.timeout { j.ticks } else { j.timeout }
+            }
+            r.slots[i] = s
+            if s.phase is .Running { record(mut r, i, "start") }
+        }
+        if changed { continue }
+        if r.active == 0 { break }
+        let next = if f.cancel > 0 { f.cancel } else { std.u64.MAX }
+        for s in r.slots {
+            if s.phase is .Running && s.due < next { next = s.due }
+        }
+        r.tick = next
+    }
+    r.events
+}

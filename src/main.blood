@@ -1,0 +1,117 @@
+namespace dromograph
+
+priv const USAGE: str = """
+    dromograph: simulate a workflow, see why it ran that way, and try changes
+
+      run FLOW [TRACE]    simulate and print the events; save a trace to a new file
+      explain RUN         show which attempts decided the finish time, and why
+      fates RUN           try all 100 outcomes on every useful pool size
+      tui RUN...          open the terminal viewer
+      gui RUN...          open the macOS viewer
+      replay TRACE        check a saved trace and print its events
+      diagram RUN         write a sequence diagram as SVG to stdout
+      mcp                 serve the tools over stdio
+      pi FILE | codex FILE
+                          list event categories from a sanitized session
+
+    RUN is a saved trace or a workflow file. All workers are simulated.
+
+    """
+
+// A workflow file is simulated. A trace must replay exactly.
+priv fn open_run(raw: str) -> Result<Trace, str> needs { std.tasks.Tasks } fails { std.json.Bad } {
+    if (try std.json.decode<Trace>(raw)) is .Ok(saved) {
+        if !replay_ok(saved) { return .Err("The trace does not replay") }
+        return .Ok(saved.clone())
+    }
+    let flow = std.json.decode<Flow>(raw)?
+    let problem = validate(flow)
+    if problem != "" { return .Err("Invalid workflow: $problem") }
+    let events = simulate(flow)
+    .Ok(Trace { version: 1, flow: move flow, events: move events })
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    2
+}
+
+priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, ui.WindowHost } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if a.len() == 1 && a[0] == "mcp" { return serve() }
+    let viewer = a.len() > 1 && (a[0] == "tui" || a[0] == "gui")
+    if a.len() < 2 || (!viewer && a.len() > (if a[0] == "run" { 3 } else { 2 })) { return refuse(USAGE) }
+    if viewer {
+        let runs: Vec<Trace> = []
+        for i in 1..a.len() {
+            match move open_run(std.sys.Fs.read_text(a[i])?)? {
+                .Ok(t) => runs.push(move t)
+                .Err(problem) => return refuse("${a[i]}: $problem")
+            }
+        }
+        let s = Viewer.open(move runs)
+        if a[0] == "gui" { return desktop(move s) }
+        return dashboard(mut s)
+    }
+    let raw = std.sys.Fs.read_text(a[1])?
+    match a[0] {
+        "pi" | "codex" => std.sys.Stdio.write_out(inspect(a[0], raw)?)?
+        "run" => {
+            let flow = std.json.decode<Flow>(raw)?
+            let problem = validate(flow)
+            if problem != "" { return refuse("Invalid workflow: $problem") }
+            let events = simulate(flow)
+            let t = Trace { version: 1, flow: move flow, events: move events }
+            if a.len() == 3 && !publish(a[2], t)? {
+                return refuse("Cannot publish trace. Choose a new writable path (existing, busy or unsupported destination).")
+            }
+            print_events(t)?
+        }
+        "replay" => {
+            let saved = std.json.decode<Trace>(raw)?
+            if !replay_ok(saved) { return refuse("The trace does not replay") }
+            print_events(saved)?
+        }
+        "explain" | "fates" | "diagram" => match move open_run(raw)? {
+            .Ok(t) => return report(a[0], t)?
+            .Err(problem) => return refuse(problem)
+        }
+        _ => return refuse(USAGE)
+    }
+    0
+}
+
+priv fn print_events(t: Trace) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..t.events.len() { std.sys.Stdio.write_out("${line(t, i)}\n")? }
+}
+
+priv fn report(kind: str, t: Trace) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if kind == "explain" {
+        std.sys.Stdio.write_out(explanation(t, study(t)))?
+        return 0
+    }
+    if kind == "fates" {
+        let began = std.sys.Clock.now()
+        let map = atlas(t.flow)
+        let took = std.sys.Clock.now() - began
+        std.sys.Stdio.write_out(fates_report(t.flow, map, fates(t.flow)))?
+        std.sys.Stdio.eprintln("Simulated in ${took / 1000000} ms of real time")
+        return 0
+    }
+    if t.flow.tasks.len() > 24 || t.events.len() > 256 {
+        return refuse("Diagram limit is 24 tasks and 256 events")
+    }
+    let svg = diagram(t) ?? ""
+    if svg.is_empty() { return refuse("Mermaid layout failed") }
+    std.sys.Stdio.write_out(svg)?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, ui.WindowHost } {
+        cli(std.os.args()) catch {
+            std.json.Bad { .. } => refuse("Invalid JSON or missing fields")
+            std.Malformed { .. } => refuse("Invalid text encoding")
+            std.sys.IoError { .. } => refuse("File or terminal I/O error")
+        }
+    }
+}

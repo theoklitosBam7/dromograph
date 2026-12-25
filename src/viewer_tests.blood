@@ -1,0 +1,146 @@
+namespace dromograph
+
+priv fn opened(move f: Flow) -> Viewer {
+    let t = traced(move f)
+    provide { std.tasks.Tasks.Deterministic } { Viewer.open([move t]) }
+}
+
+// The scene reports commands by value.
+priv fn dispatch(mut s: Viewer, move msg: Nav, move cmds: ui.Cmds<Nav>) -> ui.Cmds<Nav> {
+    provide { std.tasks.Tasks.Deterministic } { update_desktop(mut s, msg, mut cmds) }
+    move cmds
+}
+
+priv fn go(mut s: Viewer, msg: Nav) {
+    provide { std.tasks.Tasks.Deterministic } { navigate(mut s, msg) }
+}
+
+test "a what-if never changes the opened run" {
+    let s = opened(flaky())
+    let before = std.json.encode(s.readings[0].trace)
+    go(mut s, .MoreWorkers)
+    assert s.readings.len() == 2 && s.selected == 1
+    assert s.readings[1].trace.flow.workers == 2
+    assert changes(s).contains("workers 1 to 2")
+    // A second change replaces the what-if instead of stacking another one.
+    go(mut s, .NextSeed)
+    assert s.readings.len() == 2 && s.readings[1].trace.flow.workers == 2
+    go(mut s, .Reset)
+    assert s.readings.len() == 1 && s.selected == 0
+    assert std.json.encode(s.readings[0].trace) == before
+}
+
+test "next failure lands on a failing seed" {
+    let s = opened(flaky())
+    go(mut s, .NextFailure)
+    // From seed 42 the first doomed seed is 93.
+    assert s.readings[s.selected].trace.flow.seed == 93
+    assert !s.readings[s.selected].study.passed
+}
+
+test "capacity steps along the sweep and stops at its ends" {
+    let s = opened(flaky())
+    go(mut s, .MoreUnits)
+    go(mut s, .FewerUnits)
+    assert s.readings.len() == 1
+    assert s.readings[0].trace.flow.capacity == 2
+}
+
+test "playback restarts from the end and ignores beats from before a pause" {
+    let s = opened(flaky())
+    go(mut s, .Play)
+    assert s.playing && s.cursor == 0
+    let stale = s.beat
+    go(mut s, .Play)
+    go(mut s, .Play)
+    go(mut s, .Beat { of: stale })
+    assert s.cursor == 0
+    go(mut s, .Beat { of: s.beat })
+    assert s.cursor == 1
+    while s.playing { go(mut s, .Beat { of: s.beat }) }
+    assert s.cursor == last_event(s)
+}
+
+test "desktop playback schedules one beat at a time" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = opened(flaky())
+        let cmds = ui.Cmds.new<Nav>()
+        update_desktop(mut s, .Play, mut cmds)
+        assert cmds.len() == 1
+        let paused = ui.Cmds.new<Nav>()
+        update_desktop(mut s, .Play, mut paused)
+        assert paused.is_empty()
+    }
+}
+
+test "desktop buttons, keys and dragging drive the view" {
+    let s = opened(flaky())
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let scene = ui.Scene.open<Nav>(1024, 1240.0, 800.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let columns = ui.key("root").child("columns")
+    let buttons = columns.child("main").child("buttons")
+    scene.input_with(mut s, .Activate(buttons.child("first")), draw_desktop, dispatch)
+    assert s.cursor == 0
+    scene.input_with(mut s, .Activate(buttons.child("next")), draw_desktop, dispatch)
+    assert s.cursor == 1
+    scene.input_with(mut s, .Key { key: .End }, draw_desktop, dispatch)
+    assert s.cursor == last_event(s)
+    // The chart starts 132 points into the paper, which starts at the margin.
+    scene.input_with(mut s, .Down { x: 157.0, y: 300.0 }, draw_desktop, dispatch)
+    assert now_tick(s) == 0
+    scene.input_with(mut s, .Move { x: 1200.0, y: 300.0 }, draw_desktop, dispatch)
+    assert s.cursor == last_event(s)
+    scene.input_with(mut s, .Up { x: 1200.0, y: 300.0 }, draw_desktop, dispatch)
+    let rail = columns.child("rail")
+    scene.input_with(mut s, .Activate(rail.child("workers").child("more")), draw_desktop, dispatch)
+    assert s.readings[s.selected].trace.flow.workers == 2
+    // Undo appears with the what-if, one frame later.
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    scene.input_with(mut s, .Activate(buttons.child("reset")), draw_desktop, dispatch)
+    assert s.readings.len() == 1
+}
+
+priv fn screen(s: Viewer, columns: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Nav>(columns, rows)
+    let _ = app.draw { mut v => draw_terminal(s, mut v) }
+    app.text()
+}
+
+test "extreme values fit an 80 column terminal" {
+    let s = opened(Flow { seed: 0, workers: 1, capacity: 999999999, budget: 1234567890123456789, cancel: 0, tasks: [
+        Job { id: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", deps: [], ticks: 1000000, timeout: 1000000, units: 999999999, retries: 0, fail_pct: 0, cost: 1234567890123456789 }
+    ] })
+    go(mut s, .First)
+    let text = screen(s, 80, 24)
+    for part in ["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "workers 1", "units 999999999", "spent 1234567890123456789",
+        "timeout 1000000", "retries 0", "failure 0%", "q quit", "next failing fate"] {
+        assert text.contains(part)
+    }
+}
+
+test "a full-size flow keeps the current task and the keys on an 80 by 24 screen" {
+    let tasks: Vec<Job> = []
+    for i in 0..128 {
+        let deps: Vec<str> = []
+        if i > 0 { deps.push("job-${i - 1}") }
+        tasks.push(Job { deps: move deps, ..job("job-$i", 1) })
+    }
+    let s = opened(Flow { seed: 0, workers: 2, capacity: 2, budget: 200, cancel: 0, tasks: move tasks })
+    go(mut s, .Seek { tick: 64 })
+    let text = screen(s, 80, 24)
+    assert text.contains("job-64") && text.contains("next failing fate")
+    go(mut s, .Fates)
+    let panel = screen(s, 80, 24)
+    assert panel.contains("Fates by seed") && panel.contains("next failing fate")
+}
+
+test "the terminal chart shows failure and waiting without color" {
+    let f = flaky()
+    f.seed = 93
+    let s = opened(move f)
+    let text = screen(s, 100, 30)
+    assert text.contains("✗") && text.contains("┄") && text.contains("blocked")
+}

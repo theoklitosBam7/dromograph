@@ -1,0 +1,185 @@
+namespace dromograph
+
+priv fn fixture(seed: u64) -> Flow {
+    Flow { seed, workers: 1 + seed % 2, capacity: 2, budget: (seed / 2) % 8, cancel: (seed / 16) % 7,
+        tasks: [
+            Job { id: "a", deps: [], ticks: 2, units: 1, cost: 1, timeout: 2, retries: 1, fail_pct: 50 },
+            Job { id: "b", deps: ["a"], ticks: 1, units: 1, cost: 1, timeout: 2, retries: 0, fail_pct: 0 },
+            Job { id: "c", deps: [], ticks: 3, units: 1, cost: 1, timeout: 2, retries: 1, fail_pct: 0 }
+        ] }
+}
+
+priv fn varied(seed: u64) -> Flow {
+    let f = fixture(seed)
+    // Independent jobs, chain, fan-in and reverse file order.
+    match seed % 4 {
+        0 => f.tasks[1].deps = []
+        1 => f.tasks[2].deps = ["b"]
+        2 => f.tasks[1].deps = ["a", "c"]
+        _ => f.tasks[0].deps = ["c"]
+    }
+    f.tasks[0].units = 1 + (seed / 4) % 2
+    f.tasks[1].cost = (seed / 8) % 4
+    f.tasks[2].timeout = 2 + (seed / 16) % 2
+    f.tasks[2].retries = (seed / 3) % 3
+    move f
+}
+
+priv fn sound(seed: u64) -> bool {
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = varied(seed)
+        if validate(f) != "" { return false }
+        let events = simulate(f)
+        let live = [false, false, false]
+        let ended = [false, false, false]
+        let attempts: Vec<u64> = [0, 0, 0]
+        let passed = [false, false, false]
+        let units: u64 = 0
+        let tick: u64 = 0
+        let active: u64 = 0
+        let spent: u64 = 0
+        for e in events {
+            let i = e.task
+            if e.tick < tick { return false }
+            tick = e.tick
+            if ended[i] || (f.cancel > 0 && e.tick >= f.cancel && e.state != "cancelled") { return false }
+            if e.state == "start" {
+                if live[i] { return false }
+                for d in f.tasks[i].deps {
+                    if !passed[index_of(f, d)] { return false }
+                }
+                units += f.tasks[i].units
+                live[i] = true
+                attempts[i] += 1
+                active += 1
+                spent += f.tasks[i].cost
+            } else if e.state != "retry" {
+                if live[i] {
+                    active -= 1
+                    units -= f.tasks[i].units
+                    live[i] = false
+                } else if e.state != "cancelled" && e.state != "blocked" && e.state != "budget" { return false }
+                if e.state == "success" { passed[i] = true }
+                ended[i] = !((e.state == "timeout" || e.state == "failure") && e.attempt <= f.tasks[i].retries)
+            }
+            if e.attempt != attempts[i] || e.attempt > f.tasks[i].retries + 1 || active != e.active || active > f.workers || e.units != units || e.units > f.capacity || spent != e.spent || spent > f.budget { return false }
+        }
+        active == 0 && ended[0] && ended[1] && ended[2]
+    }
+}
+
+test "sample scheduler histories" {
+    verify.property(seed: 42, trials: 200) { mut t => sound(t.draw<u64>()) }
+}
+
+// A binary decision tree enumerates all seven-bit fixture inputs.
+@derive(Copy)
+priv struct Cases {}
+impl verify.Model<u64, u64> for Cases {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(1) }
+    fn actions(_m: Self, s: u64, mut out: Vec<u64>) {
+        if s < 128 { out.push(0); out.push(1) }
+    }
+    fn step(_m: Self, s: u64, a: u64) -> Option<u64> {
+        if s < 128 && a < 2 { .Some(2 * s + a) } else { .None }
+    }
+    fn check(_m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if s >= 128 && !sound(s - 128) {
+            broken.push(verify.FailureId.invariant("history", verify.FailureKind.Custom("invalid")))
+        }
+    }
+}
+
+test "finite scheduler input model" {
+    let space = verify.spec<Cases, u64, u64>(Cases {}).explore(.{ name: "scheduler", deadlock: false })
+    assert space.states_len() == 255
+}
+
+test "invalid graphs" {
+    let f = fixture(0)
+    f.tasks[0].deps = ["b"]
+    assert validate(f) == "cycle"
+    f.tasks[0].deps = ["missing"]
+    assert validate(f) == "undefined dependency"
+    f.tasks[0].deps = []
+    f.tasks[1].id = "a"
+    assert validate(f) == "invalid or duplicate id"
+}
+
+test "replay detects a changed event" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = fixture(14)
+        let events = simulate(f)
+        let t = Trace { version: 1, flow: move f, events: move events }
+        assert replay_ok(t)
+        t.events[0].attempt = 7
+        assert !replay_ok(t)
+    }
+}
+
+test "weighted capacity serializes independent jobs and cancellation wins ties" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = fixture(15)
+        f.tasks[0].units = 2
+        let events = simulate(f)
+        assert events[0].units == 2
+        assert events[1].tick == 2
+        for e in events { assert e.units <= 2 }
+        f.cancel = 2
+        let stopped = simulate(f)
+        assert stopped.len() == 4
+        for i in 1..4 {
+            assert stopped[i].state == "cancelled"
+            assert stopped[i].tick == 2
+        }
+    }
+}
+
+test "imports omit content" {
+    let pi = inspect("pi", r#"{"type":"message","message":{"role":"assistant","content":"hidden"}}"#)?
+    assert pi == "pi  1  assistant\n"
+    let codex = inspect("codex", r#"{"type":"response_item","payload":{"type":"function_call","arguments":"hidden"}}"#)?
+    assert codex == "codex  1  tool call\n"
+}
+
+// Two roots occupy two slots. Either can finish first. A join may start
+// only after both pass. Cancellation is legal at every nonterminal state.
+@derive(Copy)
+priv struct JoinModel {}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct JoinState { a: bool, b: bool, launched: bool, cancelled: bool, active: u64 }
+
+impl verify.Model<JoinState, u64> for JoinModel {
+    fn init(_m: Self, mut out: Vec<JoinState>) {
+        out.push(JoinState { a: false, b: false, launched: false, cancelled: false, active: 2 })
+    }
+    fn actions(_m: Self, s: JoinState, mut out: Vec<u64>) {
+        if s.cancelled || s.active == 0 && s.launched { return }
+        if !s.a { out.push(0) }
+        if !s.b { out.push(1) }
+        if s.a && s.b { out.push(if s.launched { 3 } else { 2 }) }
+        out.push(4)
+    }
+    fn step(_m: Self, s: JoinState, a: u64) -> Option<JoinState> {
+        let next = s
+        if s.cancelled { return .None }
+        if a == 0 && !s.a { next.a = true; next.active -= 1 }
+        else if a == 1 && !s.b { next.b = true; next.active -= 1 }
+        else if a == 2 && s.a && s.b && !s.launched { next.launched = true; next.active += 1 }
+        else if a == 3 && s.launched && s.active == 1 { next.active = 0 }
+        else if a == 4 && !(s.launched && s.active == 0) { next.cancelled = true; next.active = 0 }
+        else { return .None }
+        .Some(next)
+    }
+    fn check(_m: Self, s: JoinState, mut broken: Vec<verify.FailureId>) {
+        if s.active > 2 || (s.cancelled && s.active != 0) || (s.launched && (!s.a || !s.b || s.active > 1)) {
+            broken.push(verify.FailureId.invariant("join", verify.FailureKind.Custom("unsafe")))
+        }
+    }
+}
+
+test "abstract join interleavings and cancellation" {
+    let graph = verify.spec<JoinModel, JoinState, u64>(JoinModel {}).explore(.{ name: "join", deadlock: false })
+    assert graph.states_len() == 11
+}
