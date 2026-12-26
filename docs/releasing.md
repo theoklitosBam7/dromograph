@@ -27,6 +27,14 @@ A release starts when you push a tag such as `v0.1.0` on a commit in `main`. The
 
 4. Wait for the workflow, then follow the download steps in the [README](../README.md#install) and run `dromograph version`.
 
+5. Update the Homebrew formula. The [tap](https://github.com/theoklitosBam7/homebrew-tap) looks for a new release each day, but you can start the check at once:
+
+   ```sh
+   gh workflow run update-dromograph.yml --repo theoklitosBam7/homebrew-tap
+   ```
+
+   Wait until it passes, then check that the tap has a new commit, "Update dromograph to X.Y.Z". If GitHub stopped the daily check, first run `gh workflow enable` with the same arguments.
+
 GitHub can cancel the Mac job if it finds no runner in about 15 minutes. Then run only the jobs that did not finish, with the ID from `gh run list --workflow Release`:
 
 ```sh

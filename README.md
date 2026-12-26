@@ -6,7 +6,17 @@ Dromograph shows why a GitHub Actions run took so long, how often the workflow p
 
 ## Install
 
-You need macOS 15 or later on Apple Silicon. Download the program, check it and copy it to `~/.local/bin`:
+You need macOS 15 or later on Apple Silicon. With [Homebrew](https://brew.sh):
+
+```sh
+brew install theoklitosbam7/tap/dromograph
+```
+
+To update, run `brew upgrade dromograph`. Homebrew can get a new version up to a day after its release.
+
+### Without Homebrew
+
+Download the program, check it and copy it to `~/.local/bin`:
 
 ```sh
 cd "$(mktemp -d)"
