@@ -94,7 +94,7 @@ A pass rate is an estimate. For 95 of every 100 workflows it is within about 3 p
 
 The model assumes that failures are independent. Real failures often have a shared cause, such as a network outage, so a real pass rate can differ even if every `fail_pct` is correct.
 
-On a 10-core Apple Silicon Mac, the 40,000 simulations for `examples/release.json` take about 10 ms, or 55 ms with `BLOOD_THREADS=1`. The output is identical.
+On a 10-core Apple Silicon Mac, the 1,000 tries at 40 pool sizes for `examples/release.json` take 1 to 2 ms, or about 5 ms with `BLOOD_THREADS=1`. The output is identical.
 
 ## What to fix first
 

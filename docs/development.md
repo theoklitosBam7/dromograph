@@ -23,9 +23,9 @@ The source is in `src/`, with the Blood tests beside it. The smoke tests are in 
 | `guide.blood` | The built-in example and the text of `help github` |
 | `diagram.blood`, `protocol.blood`, `imports.blood` | SVG export, MCP tools and session inspection |
 
-The scheduler moves a virtual clock to the next completion, timeout or cancellation, so results do not depend on the speed of the computer. It evaluates attempts that end together through Blood's `Tasks` effect, then commits their results in file order.
+The scheduler moves a virtual clock to the next completion, timeout or cancellation, so results do not depend on the speed of the computer. It visits only the tasks that can start or end at that time, in file order. Attempts that end together are settled in file order too.
 
-The sweep gives each thread a pool size and runs the same scheduler inline there, using Blood's deterministic `Tasks` layer. This is why threaded and single-threaded output match.
+The sweep splits the 1,000 tries over the threads through Blood's `Tasks` effect and puts the results back in the order of the tries. This is why threaded and single-threaded output match. For each try, it starts with the largest pools. A smaller pool repeats the result without a new simulation if the most workers and units that the try used at once still fit.
 
 ## Checks
 
@@ -58,6 +58,7 @@ Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keep
 | Exact probabilities | Pass rates within 4.5 points for three independent tasks and for one task with a retry |
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |
 | Threaded and inline sweeps | Identical results for one workflow |
+| Pool map | Every pool size of 16 workflows matches its own 1,000 tries, simulated without the reuse of results |
 | Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout, also with waits for a runner and for an import with its repository name |
 | Headless job change tests | Changes to two jobs in one what-if, the pool sizes after a change, steps back to the opened job, a click on a name in the chart, and a right column that fits with every control and 30 needs |
 | Headless tooltip tests | A tooltip below its button that moves nothing, text that follows the state, and none on a control that the tour blocks |

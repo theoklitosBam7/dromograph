@@ -13,25 +13,21 @@ pub struct Try { passed: bool, finish: u64, spent: u64 }
 pub struct Odds { workers: u64, capacity: u64, passed: u64, median: u64, p95: u64, worst: u64, mean_cost: u64 }
 
 pub fn tries(f: Flow, version: u64) -> Vec<Try> needs { std.tasks.Tasks } {
-    let trial = f.clone()
-    let all: Vec<Try> = []
-    for seed in 0..TRIES {
-        trial.seed = seed
-        all.push(outcome(f, simulate(trial, version)))
-    }
+    let p = linked(f, version)
+    std.tasks.par_map_dynamic(seeds(), SHARE, { seed => outcome(p, run_try(p, seed, p.flow.workers, p.flow.capacity, false)) })
+}
+
+// Each thread takes this many tries at a time.
+priv const SHARE: u64 = 25
+
+priv fn seeds() -> Vec<u64> {
+    let all = Vec.with_capacity<u64>(TRIES)
+    for seed in 0..TRIES { all.push(seed) }
     move all
 }
 
-priv fn outcome(f: Flow, events: Vec<Event>) -> Try {
-    let one = Try { passed: false, finish: 0, spent: 0 }
-    let passes: u64 = 0
-    for e in events {
-        if e.state == "success" { passes += 1 }
-        one.finish = e.tick
-        one.spent = e.spent
-    }
-    one.passed = passes == f.tasks.len()
-    one
+priv fn outcome(p: Linked, r: Run) -> Try {
+    Try { passed: r.passed == p.flow.tasks.len(), finish: r.tick, spent: r.spent }
 }
 
 /// What one task does to all tries. `failed` counts tries in which it fails for good,
@@ -48,18 +44,48 @@ pub struct Focus { tasks: Vec<Blame>, passed: u64, time: u64, over_budget: u64, 
 
 /// All tries of one pool size, with the tasks that fail them or decide their finish.
 pub fn survey(f: Flow, version: u64) -> (Vec<Try>, Focus) needs { std.tasks.Tasks } {
+    let p = linked(f, version)
     let deps = dependencies(f)
     let floor = longest_path(f)
-    let t = Trace { version, flow: f.clone(), events: [] }
+    let shares: Vec<u64> = []
+    for i in 0..TRIES / SHARE { shares.push(i * SHARE) }
+    let parts = std.tasks.par_map_dynamic(shares, 1, { first => survey_share(p, deps, floor, first) })
     let all: Vec<Try> = []
+    let sum = no_blame(f.tasks.len())
+    for (some, part) in parts {
+        for one in some { all.push(one) }
+        for i in 0..f.tasks.len() {
+            let one = part.tasks[i]
+            sum.tasks[i].failed += one.failed
+            sum.tasks[i].no_runner += one.no_runner
+            sum.tasks[i].timed_out += one.timed_out
+            sum.tasks[i].decided += one.decided
+            sum.tasks[i].held += one.held
+            sum.tasks[i].waited += one.waited
+        }
+        sum.passed += part.passed
+        sum.time += part.time
+        sum.over_budget += part.over_budget
+        sum.cancelled += part.cancelled
+    }
+    (move all, move sum)
+}
+
+priv fn no_blame(tasks: u64) -> Focus {
     let none = Blame { failed: 0, no_runner: 0, timed_out: 0, decided: 0, held: 0, waited: 0 }
-    let sum = Focus { tasks: Vec.filled<Blame>(f.tasks.len(), none), passed: 0, time: 0, over_budget: 0, cancelled: 0 }
-    for seed in 0..TRIES {
-        t.flow.seed = seed
-        t.events = simulate(t.flow, version)
-        let one = outcome(f, t.events)
+    Focus { tasks: Vec.filled<Blame>(tasks, none), passed: 0, time: 0, over_budget: 0, cancelled: 0 }
+}
+
+// The tries from `first`, as many as one thread takes at a time.
+priv fn survey_share(p: Linked, deps: Vec<Vec<u64>>, floor: u64, first: u64) -> (Vec<Try>, Focus) {
+    let t = Trace { version: p.version, flow: p.flow.clone(), events: [] }
+    let all: Vec<Try> = []
+    let sum = no_blame(p.flow.tasks.len())
+    for seed in first..first + SHARE {
+        let r = run_try(p, seed, p.flow.workers, p.flow.capacity, true)
+        all.push(outcome(p, r))
+        t.events = move r.events
         add_try(t, study_with(t, deps, floor), mut sum)
-        all.push(one)
     }
     (move all, move sum)
 }
@@ -187,14 +213,6 @@ pub fn odds(f: Flow, all: Vec<Try>) -> Odds {
     result
 }
 
-priv struct Size { flow: Flow, version: u64 }
-
-// The sweep already runs one pool size per worker thread. Each size replays its
-// tries on the deterministic layer, which runs the same scheduler inline.
-priv fn odds_inline(size: Size) -> Odds {
-    provide { std.tasks.Tasks.Deterministic } { odds(size.flow, tries(size.flow, size.version)) }
-}
-
 /// Every worker count against every capacity worth trying, all tries each.
 /// `cells` holds one row per capacity. `best` indexes the smallest pool with the
 /// most passing tries and, among those, the earliest p95 finish.
@@ -220,40 +238,65 @@ priv fn better(a: Odds, b: Odds) -> bool {
     a.capacity < b.capacity
 }
 
-pub fn atlas(f: Flow, version: u64) -> Atlas needs { std.tasks.Tasks } {
-    // The most this flow uses when nothing limits it bounds both axes.
-    let free = f.clone()
-    let widest: u64 = 1
-    let total: u64 = 0
-    for j in f.tasks {
-        widest = std.num.max(widest, j.units)
-        total = total.saturating_add(j.units)
+// One try at one pool size, with the most workers and units it used at once.
+@derive(Copy)
+priv struct Sized { result: Try, workers: u64, capacity: u64, most_active: u64, most_units: u64 }
+
+priv fn try_size(p: Linked, seed: u64, workers: u64, capacity: u64) -> Sized {
+    let r = run_try(p, seed, workers, capacity, false)
+    Sized { result: outcome(p, r), workers, capacity, most_active: r.most_active, most_units: r.most_units }
+}
+
+// Whether the try goes the same way in this pool, which must not be larger. Whatever
+// had to wait in the larger pool waits here too, so all that it used only has to fit.
+priv fn same_try(one: Sized, workers: u64, capacity: u64) -> bool {
+    workers <= one.workers && capacity <= one.capacity && workers >= one.most_active && capacity >= one.most_units
+}
+
+// One try at every pool size, in the order of `cells`. The largest pools come first,
+// because smaller ones often repeat their result.
+priv fn try_sizes(p: Linked, seed: u64, free: Sized, workers: Vec<u64>, capacities: Vec<u64>) -> Vec<Try> {
+    let known: Vec<Sized> = [free]
+    let columns = workers.len()
+    let all = Vec.filled<Try>(columns * capacities.len(), free.result)
+    for k in 0..all.len() {
+        let at = all.len() - 1 - k
+        let w = workers[at % columns]
+        let c = capacities[at / columns]
+        let found = known.len()
+        for i in 0..known.len() { if same_try(known[i], w, c) { found = i } }
+        if found == known.len() { known.push(try_size(p, seed, w, c)) }
+        all[at] = known[found].result
     }
-    free.workers = f.tasks.len()
-    free.capacity = total
+    move all
+}
+
+pub fn atlas(f: Flow, version: u64) -> Atlas needs { std.tasks.Tasks } {
+    let p = linked(f, version)
+    let widest: u64 = 1
+    for j in f.tasks { widest = std.num.max(widest, j.units) }
+    // The most this flow uses when nothing limits it bounds both axes.
+    let free = std.tasks.par_map_dynamic(seeds(), SHARE, { seed => try_size(p, seed, std.u64.MAX, std.u64.MAX) })
     let most_workers: u64 = 1
     let most_units = widest
-    for seed in 0..TRIES {
-        free.seed = seed
-        for e in simulate(free, version) {
-            most_workers = std.num.max(most_workers, e.active)
-            most_units = std.num.max(most_units, e.units)
-        }
+    for one in free {
+        most_workers = std.num.max(most_workers, one.most_active)
+        most_units = std.num.max(most_units, one.most_units)
     }
     let workers = axis(1, most_workers, f.workers)
     // Units that never limit anything would only repeat every row.
     let least = if only_time(f) { f.capacity } else { widest }
     let capacities = axis(least, if only_time(f) { f.capacity } else { most_units }, f.capacity)
-    let sizes: Vec<Size> = []
+    let rows = std.tasks.par_map_dynamic(seeds(), SHARE, { seed => try_sizes(p, seed, free[seed], workers, capacities) })
+    let cells: Vec<Odds> = []
     for c in capacities {
         for w in workers {
-            let size = f.clone()
-            size.workers = w
-            size.capacity = c
-            sizes.push(Size { flow: move size, version })
+            let at = cells.len()
+            let all = Vec.with_capacity<Try>(TRIES)
+            for row in rows { all.push(row[at]) }
+            cells.push(Odds { workers: w, capacity: c, ..odds(f, all) })
         }
     }
-    let cells = std.tasks.par_map_dynamic(sizes, 1, odds_inline)
     let best: u64 = 0
     for i in 0..cells.len() {
         if better(cells[i], cells[best]) { best = i }

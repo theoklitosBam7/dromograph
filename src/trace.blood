@@ -13,7 +13,7 @@ pub fn line(t: Trace, i: u64) -> str {
     "${at_time(t.flow, e.tick)}   ${t.flow.tasks[e.task].id} #${e.attempt}   ${e.state}    workers ${e.active}   units ${e.units}   cost ${e.spent}"
 }
 
-pub fn replay_ok(t: Trace) -> bool needs { std.tasks.Tasks } {
+pub fn replay_ok(t: Trace) -> bool {
     let known = t.version == VERSION ||
         (t.version == 1 || t.version == 2) && !has_history(t.flow)
     known && validate(t.flow) == "" &&

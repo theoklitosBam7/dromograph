@@ -4,15 +4,14 @@ namespace dromograph
 priv enum Phase { Waiting, Queued, Running, Passed, Failed }
 
 // `due` is the tick at which the phase ends. A queued attempt has a worker and waits
-// for its runner.
+// for its runner. `left` counts the needs that have not passed yet, and `blocked` says
+// that one of them failed for good.
 @derive(Copy)
-priv struct Slot { phase: Phase, attempt: u64, due: u64, plan: Plan }
+priv struct Slot { phase: Phase, attempt: u64, due: u64, plan: Plan, fails: bool, left: u64, blocked: bool }
 
 /// What one attempt will do: wait for a runner, run, and fail if its draw is below `pct`.
 @derive(Copy)
 pub struct Plan { wait: u64, run: u64, pct: u64 }
-
-priv struct Work { task: u64, id: str, attempt: u64, seed: u64, version: u64, pct: u64 }
 
 /// The failure draw of an attempt, from 0 to 99. Version 1 only shifts one shared
 /// value, so its failures are correlated. It stays so that saved traces replay.
@@ -21,7 +20,10 @@ pub fn sample(version: u64, seed: u64, task: u64, id: str, attempt: u64) -> u64 
     draw(seed, id, attempt) % 100
 }
 
-priv fn draw(seed: u64, id: str, attempt: u64) -> u64 { std.hash.xxh64(std.bytes.of_str("$id#$attempt"), seed) }
+priv fn draw(seed: u64, id: str, attempt: u64) -> u64 {
+    let key = "$id#$attempt"
+    std.hash.xxh64(key, seed)
+}
 
 pub fn plan(j: Job, seed: u64, attempt: u64) -> Plan {
     if j.history.is_empty() { return Plan { wait: 0, run: j.ticks, pct: j.fail_pct } }
@@ -30,16 +32,67 @@ pub fn plan(j: Job, seed: u64, attempt: u64) -> Plan {
     Plan { wait: past.wait, run: past.run, pct: if past.passed { 0 } else { 100 } }
 }
 
-priv fn injected(w: Work) -> bool {
-    sample(w.version, w.seed, w.task, w.id, w.attempt) < w.pct
+// Positions of tasks, one bit each, so that a scan in file order visits only members.
+// `validate` allows at most 128 tasks.
+@derive(Copy)
+priv struct Members { low: u64, high: u64 }
+
+priv const NO_TASK: u64 = 128
+
+@inline
+priv fn with(s: Members, i: u64) -> Members {
+    if i < 64 { Members { low: s.low | 1 << i, high: s.high } } else { Members { low: s.low, high: s.high | 1 << (i - 64) } }
 }
 
-priv struct Run {
-    tick: u64, active: u64, units: u64, spent: u64,
-    slots: Vec<Slot>, events: Vec<Event>
+@inline
+priv fn without(s: Members, i: u64) -> Members {
+    let one = with(Members { low: 0, high: 0 }, i)
+    Members { low: s.low & (one.low ^ std.u64.MAX), high: s.high & (one.high ^ std.u64.MAX) }
+}
+
+// The first member at `from` or later, or `NO_TASK`.
+@inline
+priv fn next_member(s: Members, from: u64) -> u64 {
+    if from < 64 {
+        let rest = s.low >> from
+        if rest != 0 { return from + rest.trailing_zeros() }
+    }
+    let start = std.num.max(from, 64)
+    if start < NO_TASK {
+        let rest = s.high >> (start - 64)
+        if rest != 0 { return start + rest.trailing_zeros() }
+    }
+    NO_TASK
+}
+
+/// A flow with its tasks linked, to share between many tries. `needs` counts the
+/// dependencies of each task, and `users` lists the tasks that depend on it.
+pub struct Linked { flow: Flow, version: u64, needs: Vec<u64>, users: Vec<Vec<u64>> }
+
+pub fn linked(f: Flow, version: u64) -> Linked {
+    let needs: Vec<u64> = []
+    let users = Vec.filled<Vec<u64>>(f.tasks.len(), [])
+    let deps = dependencies(f)
+    for i in 0..deps.len() {
+        needs.push(deps[i].len())
+        for d in deps[i] { users[d].push(i) }
+    }
+    Linked { flow: f.clone(), version, needs: move needs, users: move users }
+}
+
+/// The state of one try and, after `run_try`, its result. `passed` counts tasks, and
+/// `most_active` and `most_units` are the peaks. `events` stays empty unless `keep` is
+/// set. `ready` has the waiting tasks that can start or are blocked, and `live` those
+/// with a worker.
+pub struct Run {
+    tick: u64, active: u64, units: u64, spent: u64, passed: u64
+    most_active: u64, most_units: u64
+    keep: bool, events: Vec<Event>
+    priv slots: Vec<Slot>, priv ready: Members, priv live: Members
 }
 
 priv fn record(mut r: Run, i: u64, state: str) {
+    if !r.keep { return }
     r.events.push(Event { tick: r.tick, task: i, attempt: r.slots[i].attempt,
         state: state.clone(), active: r.active, units: r.units, spent: r.spent })
 }
@@ -51,96 +104,122 @@ priv fn launch(mut r: Run, f: Flow, i: u64) {
     record(mut r, i, "start")
 }
 
-// Only the scheduler commits transitions. Resolve simultaneous completions in file order.
-pub fn simulate(f: Flow, version: u64) -> Vec<Event> needs { std.tasks.Tasks } {
-    let r = Run { tick: 0, active: 0, units: 0, spent: 0, slots: [], events: [] }
-    let n = f.tasks.len()
-    let deps = dependencies(f)
-    for _ in 0..n { r.slots.push(Slot { phase: .Waiting, attempt: 0, due: 0, plan: Plan { wait: 0, run: 0, pct: 0 } }) }
+// The task failed for good, so the tasks that need it cannot start.
+priv fn give_up(mut r: Run, p: Linked, i: u64) {
+    r.slots[i].phase = .Failed
+    for user in p.users[i] {
+        r.slots[user].blocked = true
+        if r.slots[user].phase is .Waiting { r.ready = with(r.ready, user) }
+    }
+}
+
+priv fn finish(mut r: Run, p: Linked, i: u64) {
+    let j = p.flow.tasks[i]
+    let s = r.slots[i]
+    r.active -= 1
+    r.units -= j.units
+    r.live = without(r.live, i)
+    let late = s.plan.run > j.timeout
+    if late || s.fails {
+        record(mut r, i, if late { "timeout" } else { "failure" })
+        if s.attempt > j.retries { return give_up(mut r, p, i) }
+        r.slots[i].phase = .Waiting
+        r.ready = with(r.ready, i)
+        record(mut r, i, "retry")
+        return
+    }
+    r.slots[i].phase = .Passed
+    r.passed += 1
+    for user in p.users[i] {
+        r.slots[user].left -= 1
+        if r.slots[user].left == 0 { r.ready = with(r.ready, user) }
+    }
+    record(mut r, i, "success")
+}
+
+priv fn begin_attempt(mut r: Run, p: Linked, seed: u64, i: u64) {
+    let j = p.flow.tasks[i]
+    r.active += 1
+    r.units += j.units
+    r.spent += j.cost
+    r.most_active = std.num.max(r.most_active, r.active)
+    r.most_units = std.num.max(r.most_units, r.units)
+    r.ready = without(r.ready, i)
+    r.live = with(r.live, i)
+    let s = r.slots[i]
+    s.phase = .Queued
+    s.attempt += 1
+    s.plan = plan(j, seed, s.attempt)
+    s.fails = s.plan.pct == 100 || s.plan.pct > 0 && sample(p.version, seed, i, j.id, s.attempt) < s.plan.pct
+    s.due = r.tick + s.plan.wait
+    r.slots[i] = s
+    if s.plan.wait > 0 { record(mut r, i, "wait") } else { launch(mut r, p.flow, i) }
+}
+
+pub fn simulate(f: Flow, version: u64) -> Vec<Event> {
+    let r = run_try(linked(f, version), f.seed, f.workers, f.capacity, true)
+    move r.events
+}
+
+/// One try. Only this scheduler commits transitions. Resolve simultaneous completions
+/// in file order. The seed and the pool replace those of the flow.
+pub fn run_try(p: Linked, seed: u64, workers: u64, capacity: u64, keep: bool) -> Run {
+    let f = p.flow
+    let nobody = Members { low: 0, high: 0 }
+    let r = Run { tick: 0, active: 0, units: 0, spent: 0, passed: 0, most_active: 0, most_units: 0, keep, events: [],
+        slots: Vec.with_capacity<Slot>(f.tasks.len()), ready: nobody, live: nobody }
+    for i in 0..f.tasks.len() {
+        r.slots.push(Slot { phase: .Waiting, attempt: 0, due: 0, plan: Plan { wait: 0, run: 0, pct: 0 }, fails: false, left: p.needs[i], blocked: false })
+        if p.needs[i] == 0 { r.ready = with(r.ready, i) }
+    }
     loop {
         if f.cancel > 0 && r.tick >= f.cancel {
-            for i in 0..n {
-                let p = r.slots[i].phase
-                if p is .Running | .Queued {
+            for i in 0..f.tasks.len() {
+                let phase = r.slots[i].phase
+                if phase is .Running | .Queued {
                     r.active -= 1
                     r.units -= f.tasks[i].units
-                } else if !(p is .Waiting) { continue }
+                } else if !(phase is .Waiting) { continue }
                 record(mut r, i, "cancelled")
             }
             break
         }
-        let batch: Vec<Work> = []
-        for i in 0..n {
+        let i = next_member(r.live, 0)
+        while i < NO_TASK {
             let s = r.slots[i]
             // Without a runner, the attempt ends with its wait.
-            let ends = s.phase is .Running || s.phase is .Queued && s.plan.run == 0
-            if ends && s.due == r.tick {
-                batch.push(Work { task: i, id: f.tasks[i].id.clone(), attempt: s.attempt, seed: f.seed, version, pct: s.plan.pct })
-            }
+            if s.due == r.tick && (s.phase is .Running || s.plan.run == 0) { finish(mut r, p, i) }
+            i = next_member(r.live, i + 1)
         }
-        if !batch.is_empty() {
-            let failed = std.tasks.par_map(batch, injected)
-            for k in 0..batch.len() {
-                let i = batch[k].task
-                let j = f.tasks[i]
-                let s = r.slots[i]
-                r.active -= 1
-                r.units -= j.units
-                let late = s.plan.run > j.timeout
-                if late || failed[k] {
-                    s.phase = .Failed
-                    if s.attempt <= j.retries { s.phase = .Waiting }
-                    record(mut r, i, if late { "timeout" } else { "failure" })
-                    if s.phase is .Waiting { record(mut r, i, "retry") }
-                } else {
-                    s.phase = .Passed
-                    record(mut r, i, "success")
-                }
-                r.slots[i] = s
-            }
-        }
-        for i in 0..n {
+        i = next_member(r.live, 0)
+        while i < NO_TASK {
             if r.slots[i].phase is .Queued && r.slots[i].due == r.tick { launch(mut r, f, i) }
+            i = next_member(r.live, i + 1)
         }
         let changed = false
-        for i in 0..n {
-            let s = r.slots[i]
-            if !(s.phase is .Waiting) { continue }
+        i = next_member(r.ready, 0)
+        while i < NO_TASK {
             let j = f.tasks[i]
-            let blocked = false
-            let ready = true
-            for d in deps[i] {
-                let p = r.slots[d].phase
-                if p is .Failed { blocked = true }
-                if !(p is .Passed) { ready = false }
-            }
-            if !blocked && !ready { continue }
+            let blocked = r.slots[i].blocked
             if blocked || j.cost > f.budget - r.spent {
-                s.phase = .Failed
+                r.ready = without(r.ready, i)
+                give_up(mut r, p, i)
                 record(mut r, i, if blocked { "blocked" } else { "budget" })
                 changed = true
-            } else {
-                if r.active >= f.workers || j.units > f.capacity - r.units { continue }
-                r.active += 1
-                r.units += j.units
-                r.spent += j.cost
-                s.phase = .Queued
-                s.attempt += 1
-                s.plan = plan(j, f.seed, s.attempt)
-                s.due = r.tick + s.plan.wait
+            } else if r.active < workers && j.units <= capacity - r.units {
+                begin_attempt(mut r, p, seed, i)
             }
-            r.slots[i] = s
-            if s.phase is .Queued {
-                if s.plan.wait > 0 { record(mut r, i, "wait") } else { launch(mut r, f, i) }
-            }
+            i = next_member(r.ready, i + 1)
         }
         if changed { continue }
         if r.active == 0 { break }
         let next = if f.cancel > 0 { f.cancel } else { std.u64.MAX }
-        for s in r.slots {
-            if s.phase is .Running | .Queued && s.due < next { next = s.due }
+        i = next_member(r.live, 0)
+        while i < NO_TASK {
+            next = std.num.min(next, r.slots[i].due)
+            i = next_member(r.live, i + 1)
         }
         r.tick = next
     }
-    r.events
+    move r
 }

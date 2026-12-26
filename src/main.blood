@@ -67,7 +67,7 @@ priv fn wrong_file(path: str, raw: str, problem: std.json.Bad) -> str {
     "$name is not a flow file or a saved trace. Line ${place.line}: ${field}expected ${problem.expected}."
 }
 
-priv fn read_flow(path: str, raw: str) -> Trace needs { std.tasks.Tasks } fails { Refusal } {
+priv fn read_flow(path: str, raw: str) -> Trace fails { Refusal } {
     let flow = match move (try std.json.decode<Flow>(raw)) {
         .Ok(found) => found
         .Err(problem) => fail Refusal { message: wrong_file(path, raw, problem) }
@@ -78,7 +78,7 @@ priv fn read_flow(path: str, raw: str) -> Trace needs { std.tasks.Tasks } fails 
     Trace { version: VERSION, flow: move flow, events: move events }
 }
 
-priv fn read_trace(path: str, raw: str) -> Trace needs { std.tasks.Tasks } fails { Refusal } {
+priv fn read_trace(path: str, raw: str) -> Trace fails { Refusal } {
     let saved = match move (try std.json.decode<Trace>(raw)) {
         .Ok(found) => found
         .Err(problem) => fail Refusal { message: wrong_file(path, raw, problem) }
@@ -93,7 +93,7 @@ priv fn run_text(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
     if path == "example" { EXAMPLE.clone() } else { read_file(path)? }
 }
 
-priv fn open_run(path: str) -> Trace needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
+priv fn open_run(path: str) -> Trace needs { std.sys.Fs } fails { Refusal } {
     let raw = run_text(path)?
     if raw.contains("\"events\"") { return read_trace(path, raw)? }
     read_flow(path, raw)?

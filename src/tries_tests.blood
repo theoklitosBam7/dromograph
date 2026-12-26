@@ -56,6 +56,23 @@ test "threads and the inline layer sweep to the same result" {
     assert inline == threaded
 }
 
+test "every pool size on the map matches its own tries" {
+    provide { std.tasks.Tasks.Deterministic } {
+        for seed in 0..16 {
+            // Units, retries and waits for a runner all compete here.
+            let f = if seed % 2 == 0 { varied(seed) } else { recorded(seed) }
+            for extra in recorded(seed + 5).tasks { f.tasks.push(Job { id: "${extra.id}2", deps: [], ..extra.clone() }) }
+            f.budget = 5 + seed
+            f.capacity = 3
+            for cell in atlas(f, VERSION).cells {
+                f.workers = cell.workers
+                f.capacity = cell.capacity
+                assert std.json.encode(odds(f, tries(f, VERSION))) == std.json.encode(cell)
+            }
+        }
+    }
+}
+
 test "limits near the integer maximum do not overflow" {
     provide { std.tasks.Tasks.Deterministic } {
         let half: u64 = 9223372036854775808
