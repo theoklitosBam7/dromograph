@@ -45,3 +45,40 @@ test "a job change alters only the tries that it affects" {
         assert lost > 250 && lost < 420
     }
 }
+
+priv fn done(passed: bool, finish: u64) -> Try { Try { passed, finish, spent: 0 } }
+
+test "the time that a change saves counts only tries that pass before and after" {
+    let before: Vec<Try> = [done(true, 10), done(true, 40), done(false, 5), done(true, 20), done(true, 8)]
+    // The repaired third try and the lost fourth one do not count.
+    let after: Vec<Try> = [done(true, 10), done(true, 11), done(true, 90), done(false, 1), done(true, 9)]
+    let some = gain(before, after)
+    // 58 ticks become 30, over three tries.
+    assert some.both == 3 && some.sooner == 1 && some.saved == 9
+    let slower = gain(after, before)
+    assert slower.saved == 0 && slower.sooner == 1
+    assert gain([done(false, 3)], [done(true, 2)]).both == 0
+}
+
+test "improve tests each change that can do something" {
+    let f = Flow { seed: 0, workers: 3, capacity: 3, budget: 99, cancel: 0, tasks: [
+        Job { history: [Recorded { wait: 2, run: 4, passed: true }, Recorded { wait: 0, run: 9, passed: false }], ..job("a", 1) },
+        Job { fail_pct: 30, ..job("b", 1) },
+        Job { deps: ["a", "b"], ..job("c", 1) }
+    ] }
+    let names: Vec<str> = []
+    for e in single_edits(f) {
+        check_edit(f, e) catch { Refusal { message } => assert message == "" }
+        names.push(question(f, [e.clone()]))
+    }
+    assert std.text.join(names, "\n") == """
+        What if a takes 50% of its time?
+        What if a gets a runner at once?
+        What if a never fails on a runner?
+        What if b takes 50% of its time?
+        What if b never fails?
+        What if c takes 50% of its time?
+        What if c does not need a?
+        What if c does not need b?
+        """
+}

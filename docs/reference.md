@@ -7,6 +7,7 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 - [Tries and pool sizes](#tries-and-pool-sizes)
 - [What to fix first](#what-to-fix-first)
 - [Change one job](#change-one-job)
+- [Find the best change](#find-the-best-change)
 - [GitHub Actions import](#github-actions-import)
 - [Flow files](#flow-files)
 - [Trace output policy](#trace-output-policy)
@@ -23,6 +24,7 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 | `run FLOW [TRACE]` | Prints the events. With a second path, also saves a trace to that new file |
 | `explain RUN` | Prints [what to fix first](#what-to-fix-first), then the attempts that decided the finish time, and why each one started when it did |
 | `tries RUN` | Simulates 1,000 tries for each pool size, and prints pass rates and finish times |
+| `improve RUN` | Tests changes to every job, one at a time, and [lists those that help most](#find-the-best-change) |
 | `what-if RUN JOB CHANGE...` | [Changes one job](#change-one-job), and compares all 1,000 tries before and after |
 | `tui RUN...` | Opens one or more runs in the terminal viewer |
 | `gui RUN...` | Opens one or more runs in the macOS window |
@@ -142,6 +144,37 @@ The window has the same changes below "Change a job". It starts with the job fro
 Test a change this way instead of editing `history`. Each try selects a recorded attempt by its position, so a shorter `history` gives the tries different attempts, and an empty one also removes the failures and waits. `what-if` replaces attempts in place, so the difference comes from your change.
 
 The result is an estimate from past runs. It assumes that a faster job is faster by the same share in every attempt, and it does not show the cost of a change. For example, a job that no longer needs the tests also uses runner time when the tests fail.
+
+## Find the best change
+
+`improve` tests every single change and lists up to five in each of two lists:
+
+```sh
+dromograph improve example
+```
+
+```text
+More tries pass:
+    pass    saved   sooner     half      95%   change
+   42.5%        -        -     6:13    10:15   now
+   65.1%     1:48     100%     6:10     6:15   build gets a runner at once
+   64.4%        -        -     6:13    10:15   Test on windows-latest never fails on a runner
+```
+
+The second list, `Passing tries finish sooner`, has the same columns. It leaves out changes that lower the pass rate.
+
+For each job, it tests `time=50%`, `runner=at-once` if the job has recorded waits, `failures=none` if it can fail on a runner, and `skip` for each need. These are the changes of [`what-if`](#change-one-job), and `pass`, `half` and `95%` are the same results. The other two columns compare each try with itself, and count only tries that pass before and after the change:
+
+- `saved` is the average time saved, and orders the second list. A change that saves less than half a second or half a tick on average does not count as sooner.
+- `sooner` is the share of those tries that finish sooner. A large `saved` with a small `sooner` comes from a few slow tries. In the runs of one real project, a single wait of 65 minutes put a job at the top of the list, but only 5% of tries finished sooner.
+
+Read the lists as a place to start:
+
+- **Half the time is a test value.** Dromograph does not know which jobs you can make faster, or by how much. Use `what-if` with a time that you expect.
+- **A need can have a good reason.** The job can use files from the other job, or it must not start before the tests pass, such as a release. A job that only collects results must wait for the others.
+- **Changes do not add up.** Each one is tested alone. After you make a change, another job can take its place.
+
+The command simulates 1,000 tries for each change. A workflow with 77 jobs and 229 changes takes about 1 second. Thousands of needs can take 20 seconds.
 
 ## GitHub Actions import
 

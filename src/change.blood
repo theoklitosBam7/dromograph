@@ -56,17 +56,20 @@ priv fn listed_with(parts: Vec<str>, last: str) -> str {
     "${std.text.join(parts.slice(0, n - 1), ", ")} $last ${parts[n - 1]}"
 }
 
+/// The job and its changes as a statement, such as "build takes 50% of its time".
+priv fn statement(j: Job, e: Edit) -> str {
+    let parts: Vec<str> = []
+    if e.time != 100 { parts.push("takes ${e.time}% of its time") }
+    if e.at_once { parts.push("gets a runner at once") }
+    if e.no_failures { parts.push(if j.history.is_empty() { "never fails" } else { "never fails on a runner" }) }
+    if !e.skipped.is_empty() { parts.push("does not need ${listed_with(e.skipped, "or")}") }
+    "${j.id} ${listed_with(parts, "and")}"
+}
+
 /// The changes as one question. `f` is the flow without them.
 pub fn question(f: Flow, edits: Vec<Edit>) -> str {
     let jobs: Vec<str> = []
-    for e in edits {
-        let parts: Vec<str> = []
-        if e.time != 100 { parts.push("takes ${e.time}% of its time") }
-        if e.at_once { parts.push("gets a runner at once") }
-        if e.no_failures { parts.push(if f.tasks[e.task].history.is_empty() { "never fails" } else { "never fails on a runner" }) }
-        if !e.skipped.is_empty() { parts.push("does not need ${listed_with(e.skipped, "or")}") }
-        jobs.push("${f.tasks[e.task].id} ${listed_with(parts, "and")}")
-    }
+    for e in edits { jobs.push(statement(f.tasks[e.task], e)) }
     "What if ${std.text.join(jobs, "; ")}?"
 }
 
@@ -152,5 +155,108 @@ pub fn what_if_report(t: Trace, e: Edit) -> str needs { std.tasks.Tasks } {
     result.push("\nAfter this change:\n")
     for one in fix_lines(changed, focus) { result.push("  $one\n") }
     result.push("\nEvery try keeps its random draws, so the difference comes from the change.\nThe rates are still estimates.\n")
+    move result
+}
+
+// The run time that `improve` tests for every job, in percent.
+priv const TESTED_TIME: u64 = 50
+// The most changes in each list of `improve`.
+priv const LISTED: u64 = 5
+
+/// Every change that `improve` tests: one change to one job, in file order.
+pub fn single_edits(f: Flow) -> Vec<Edit> {
+    let all: Vec<Edit> = []
+    for i in 0..f.tasks.len() {
+        let j = f.tasks[i]
+        all.push(Edit { task: i, time: TESTED_TIME })
+        if has_waits(j) { all.push(Edit { task: i, at_once: true }) }
+        if has_failures(j) { all.push(Edit { task: i, no_failures: true }) }
+        for id in j.deps { all.push(Edit { task: i, skipped: [id.clone()] }) }
+    }
+    move all
+}
+
+/// What a change does to the finish times. `both` counts the tries that pass before and
+/// after, and `sooner` those of them that finish sooner. `saved` is the average time
+/// saved in `both`, in whole ticks, and 0 if there is none.
+@derive(Copy)
+pub struct Gain { saved: u64, sooner: u64, both: u64 }
+
+/// Compare try by try. A repaired try can be slow, and would otherwise make the change
+/// look slower, so only tries that pass before and after count.
+pub fn gain(before: Vec<Try>, after: Vec<Try>) -> Gain {
+    let result = Gain { saved: 0, sooner: 0, both: 0 }
+    let old: u64 = 0
+    let new: u64 = 0
+    for i in 0..before.len() {
+        if !before[i].passed || !after[i].passed { continue }
+        result.both += 1
+        if after[i].finish < before[i].finish { result.sooner += 1 }
+        old += before[i].finish
+        new += after[i].finish
+    }
+    if result.both > 0 { result.saved = (old.saturating_sub(new) + result.both / 2) / result.both }
+    result
+}
+
+priv struct Tested { edit: Edit, odds: Odds, gain: Gain }
+
+// More of `first` comes first, then more of `second`. Equal changes keep the file order.
+priv fn by_most(first: Tested -> u64, second: Tested -> u64, a: Tested, b: Tested) -> Ordering {
+    if first(a) != first(b) { return first(b).cmp(first(a)) }
+    second(b).cmp(second(a))
+}
+
+priv fn result_row(f: Flow, o: Odds, g: Gain, name: str) -> str {
+    let saved = if g.saved == 0 { "-" } else { cell_time(f, g.saved) }
+    let half = if o.passed == 0 { "-" } else { cell_time(f, o.median) }
+    let most = if o.passed == 0 { "-" } else { cell_time(f, o.p95) }
+    "${pad("${pass_rate(o)}%", 8)}${pad(saved, 9)}${pad(percent(g.sooner, g.both), 9)}${pad(half, 9)}${pad(most, 9)}   $name\n"
+}
+
+priv fn result_table(f: Flow, now: Odds, best: Vec<Tested>) -> str {
+    let result = "${pad("pass", 8)}${pad("saved", 9)}${pad("sooner", 9)}${pad("half", 9)}${pad("95%", 9)}   change\n"
+    result.push(result_row(f, now, Gain { saved: 0, sooner: 0, both: 0 }, "now"))
+    for i in 0..std.num.min(best.len(), LISTED) {
+        let one = best[i]
+        result.push(result_row(f, one.odds, one.gain, statement(f.tasks[one.edit.task], one.edit)))
+    }
+    move result
+}
+
+/// What `improve` prints below the title: the best single changes, after a test of each.
+pub fn improve_report(t: Trace) -> str needs { std.tasks.Tasks } {
+    let f = t.flow
+    let before = tries(f, t.version)
+    let now = odds(f, before)
+    let edits = single_edits(f)
+    let safer: Vec<Tested> = []
+    let faster: Vec<Tested> = []
+    let useless: u64 = 0
+    for e in edits {
+        let changed = f.clone()
+        changed.tasks[e.task] = changed_job(f.tasks[e.task], e)
+        let after = tries(changed, t.version)
+        let one = odds(changed, after)
+        let times = gain(before, after)
+        let more = one.passed > now.passed
+        let sooner = times.saved > 0 && one.passed >= now.passed
+        if more { safer.push(Tested { edit: e.clone(), odds: one, gain: times }) }
+        if sooner { faster.push(Tested { edit: e.clone(), odds: one, gain: times }) }
+        if !more && !sooner { useless += 1 }
+    }
+    safer.sort_by({ a, b => by_most({ x => x.odds.passed }, { x => x.gain.saved }, a, b) })
+    faster.sort_by({ a, b => by_most({ x => x.gain.saved }, { x => x.odds.passed }, a, b) })
+
+    let result = "${pass_sentence(now)} ${finish_sentence(f, now)}".trim().clone()
+    result.push("\nTested ${edits.len()} changes, one at a time. $useless of them are no improvement.\n")
+    if t.version == 1 { result.push("This old trace has correlated failures, so these rates can mislead.\n") }
+    if !safer.is_empty() { result.push("\nMore tries pass:\n${result_table(f, now, safer)}") }
+    if !faster.is_empty() { result.push("\nPassing tries finish sooner:\n${result_table(f, now, faster)}") }
+    if safer.is_empty() && faster.is_empty() { return move result }
+    result.push("\n  pass: share of the $TRIES simulated tries that pass\n  saved: average time saved in the tries that pass now and after the change\n  sooner: share of those tries that finish sooner. If this is small, the average comes from a few slow tries\n  half, 95%: time within which that share of the passing tries finish\n")
+    result.push("\n$TESTED_TIME% of its time is only a test value. Check how much time you can really save.\n")
+    result.push("Dromograph does not know why a job needs another. Check that before you remove a need.\n")
+    result.push("The rates are estimates. To look at one change: dromograph what-if FILE JOB CHANGE\n")
     move result
 }

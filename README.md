@@ -86,7 +86,13 @@ This is the only command that uses the network. It only reads from GitHub, and `
 
 The colored lines show one try, and another job can be the slowest in the next one.
 
-Before you change the real workflow, test the change. In the window, click the name of a job beside the chart, then use the controls below "Change a job". Or use `what-if`, which prints the pass rate and times before and after:
+To see which changes help most, let Dromograph test changes to every job, one at a time. It lists the changes that make more tries pass, and those that save the most time:
+
+```sh
+dromograph improve example
+```
+
+Before you change the real workflow, test the change with your own values. In the window, click the name of a job beside the chart, then use the controls below "Change a job". Or use `what-if`, which prints the pass rate and times before and after:
 
 ```sh
 dromograph what-if example build runner=at-once
@@ -102,6 +108,7 @@ You can also change the time of a job, remove its failures, or skip a job it nee
 | `dromograph gui FILE` | Opens a flow file in the window |
 | `dromograph tui FILE` | Opens it in the terminal |
 | `dromograph explain FILE` | Prints what to fix first, and what decided the finish time |
+| `dromograph improve FILE` | Tests changes to every job, and lists those that help most |
 | `dromograph what-if FILE JOB CHANGE` | Changes one job, and compares the results before and after |
 | `dromograph tries FILE` | Compares pass rates and times for different numbers of workers |
 

@@ -16,6 +16,7 @@ priv const USAGE: str = """
       gui RUN...          open the macOS viewer
       tui RUN...          open the terminal viewer
       explain RUN         show what to fix first, and what decided the finish time
+      improve RUN         test changes to every job, and list those that help most
       tries RUN           simulate 1000 tries for each pool size and show how often they pass
       what-if RUN JOB CHANGE...
                           change one job, and compare all tries before and after. CHANGE is
@@ -172,7 +173,7 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
             print_events(t)?
         }
         "replay" => print_events(read_trace(a[1], read_file(a[1])?)?)?
-        "explain" | "tries" | "diagram" => return report(a[0], open_run(a[1])?, file_name(a[1]))?
+        "explain" | "improve" | "tries" | "diagram" => return report(a[0], open_run(a[1])?, file_name(a[1]))?
         _ => return refuse(USAGE)
     }
     0
@@ -233,6 +234,11 @@ priv fn report(kind: str, t: Trace, file: str) -> u8 needs { std.sys.Stdio, std.
         std.sys.Stdio.write_out("${pass_sentence(now)} ${finish_sentence(t.flow, now)}".trim())?
         if t.version == 1 { std.sys.Stdio.write_out("\nThis old trace has correlated failures, so that rate can mislead.")? }
         std.sys.Stdio.write_out("\n${std.text.join(fix_lines(t.flow, focus), "\n")}\n\n${explanation(t, study(t))}\n${blame_table(t.flow, focus)}")?
+        return 0
+    }
+    if kind == "improve" {
+        print_title(t, file)?
+        std.sys.Stdio.write_out(improve_report(t))?
         return 0
     }
     if kind == "tries" {

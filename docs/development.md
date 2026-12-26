@@ -15,7 +15,7 @@ The source is in `src/`, with the Blood tests beside it. The smoke tests are in 
 | `publish.blood` | Safe trace writes |
 | `insight.blood` | Attempts, waits and the chain that decided the finish time |
 | `tries.blood` | The sweep over tries and pool sizes, and what to fix first |
-| `change.blood` | Changes to one job, and the comparison before and after |
+| `change.blood` | Changes to one job, the comparison before and after, and the search for the best change |
 | `viewer.blood` | State, what-ifs, playback, wording and colors for both viewers |
 | `terminal.blood`, `desktop.blood` | Layout and input for each viewer |
 | `actions.blood` | The GitHub Actions import |
@@ -54,6 +54,7 @@ Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keep
 | 800 sampled histories, half with recorded attempts | The deciding chain covers every tick from zero to the finish |
 | Summary of what to fix first | Exact failures, times and lines for one workflow with the version 1 draw, each reason in the text, and for 12 sampled workflows that every try and every tick is counted. The smoke tests count the failures of two workflows separately |
 | Changes to one job | Every replaced attempt worked out by hand, and a workflow in which only the tries without a runner change. The smoke tests calculate the pass count, median and p95 of two changed workflows separately, for `what-if` and the MCP tool, and check the refusals |
+| The best change | The list of changes for one workflow, and the time saved for tries worked out by hand. The smoke tests calculate the time saved and the share of tries that finish sooner separately for one change |
 | Timelines worked out by hand | Every event for a recorded pass, failure, missing runner, timeout and cancelled wait |
 | Exact probabilities | Pass rates within 4.5 points for three independent tasks and for one task with a retry |
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |

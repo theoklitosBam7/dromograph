@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory() as root:
     example = cli("example")
     assert example.stdout == cli("actions", "examples/actions.yml", "examples/actions-jobs.json", "examples/actions-history.json").stdout
     assert cli("explain", "example").stdout.decode() in Path("README.md").read_text()
-    assert all(cli(command, "example").returncode == 0 for command in ("run", "tries", "diagram"))
+    assert all(cli(command, "example").returncode == 0 for command in ("run", "improve", "tries", "diagram"))
     assert b'dromograph github "CI"' in cli("help", "github").stdout
     # An installed program needs nothing from the repository.
     bin_dir = Path(root, "my bin")
@@ -241,22 +241,27 @@ assert 0 < len(unlucky) and repeated["current"]["passed"] == 1000 - len(unlucky)
 assert repeated["failing_seeds"] == unlucky[:20]
 assert [job["no_runner"] for job in repeated["fix_first"]["jobs"] if job["task"] == "test"] == [len(unlucky)]
 
-def expected(entries):
-    """Pass count, median and p95 of the history flow, with these attempts of the test job.
+def finishes(entries):
+    """The finish of each try of the history flow, or None if it fails.
 
-    It starts at 2 beside lint, which takes 3. Then ship takes 1. A failed attempt has one retry."""
-    finishes = []
+    The test job starts at 2 beside lint, which takes 3. Then ship takes 1. A failed attempt has one retry."""
+    result = []
     for s in range(1000):
-        spent = 0
+        spent, finish = 0, None
         for text in ("test#1", "test#2"):
             wait, run, passed = entries[draw(s, text) % len(entries)]
             spent += wait + run
             if passed:
-                finishes.append(2 + max(spent, 3) + 1)
+                finish = 2 + max(spent, 3) + 1
                 break
-    finishes.sort()
-    rank = lambda share: finishes[-(-len(finishes) * share // 100) - 1]
-    return len(finishes), rank(50), rank(95)
+        result.append(finish)
+    return result
+
+def expected(entries):
+    """Pass count, median and p95 of the history flow, with these attempts of the test job."""
+    passes = sorted(finish for finish in finishes(entries) if finish)
+    rank = lambda share: passes[-(-len(passes) * share // 100) - 1]
+    return len(passes), rank(50), rank(95)
 
 for i, entries in [(17, [(0,2,True), (0,1,True), (0,2,True)]), (18, [(0,2,True), (3,1,True), (9,0,False)])]:
     found = r[i]["result"]["structuredContent"]
@@ -309,6 +314,17 @@ with tempfile.TemporaryDirectory() as root:
     assert row["tries that pass"] == [f"{100 - len(unlucky) / 10:.1f}%", f"{n / 10:.1f}%"]
     assert b"does not alter these results" in cli("what-if",waits,"fetch","time=110%").stdout
     assert b'does not need fetch?' in cli("what-if",waits,"test","skip=FET").stdout and waits.read_bytes() == kept
+    # Every single change, ranked. Count one of them here, try by try: test gets a runner at once.
+    ranked = cli("improve",waits)
+    lists = ranked.stdout.decode().split("\n\n")
+    assert ranked.returncode == 0 and "Tested 9 changes, one at a time." in lists[1]
+    now, then = finishes([(0,4,True), (3,2,True), (9,0,False)]), finishes([(0,4,True), (0,2,True), (0,4,True)])
+    both = [(a,b) for a, b in zip(now, then) if a and b]
+    saved = round(sum(a - b for a, b in both) / len(both))
+    sooner = round(100 * sum(b < a for a, b in both) / len(both))
+    assert saved > 0 and lists[2].splitlines()[0] == "More tries pass:"
+    assert [line.split()[:3] + line.split()[5:] for line in lists[2].splitlines()[3:]] == [["100.0%", str(saved), f"{sooner}%", *"test gets a runner at once".split()]]
+    assert lists[3].splitlines()[0] == "Passing tries finish sooner:" and waits.read_bytes() == kept
     for args, reason in [((), b"at least one change. For example"), (("t",), b"at least one change. For example"),
                          (("t","time=50%"), b"More than one job"), (("gone\x1b","time=50%"), b'No job matches "gone?"'),
                          (("test","time=5%"), b"from 10% to 200%"), (("test","time=x"), b"is not a time"),
@@ -316,7 +332,7 @@ with tempfile.TemporaryDirectory() as root:
                          (("test","failures=none"), b"no failures on a runner"), (("test","time=100%"), b"Nothing changes"),
                          (("fetch","skip=test"), b"There are none")]:
         assert refused(cli("what-if",waits,*args), reason), (args, cli("what-if",waits,*args).stderr)
-    for command in ("replay","diagram","explain","tries","tui","gui"):
+    for command in ("replay","diagram","explain","improve","tries","tui","gui"):
         assert refused(cli(command,bad), b"does not replay")
 
 workflow = Path("examples/actions.yml").read_text()
