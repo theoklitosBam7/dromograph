@@ -43,6 +43,8 @@ python3 tests/smoke.py
 
 Build before the smoke tests, because they run the built program.
 
+GitHub Actions runs the same checks on each push, in `.github/workflows/checks.yml`. It skips a push that changes only `docs/` and `AGENTS.md`. A change to `README.md` runs the checks, because the smoke tests compare its example with the program. The runner is a Mac with Apple Silicon, because the window and the installer need one. The workflow installs Blood from its release and checks the hash of the archive. When you change the Blood version in `package.blood`, change the version and the hash there too.
+
 Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keeps its state in the user cache, so the warning is harmless.
 
 ## What the tests cover

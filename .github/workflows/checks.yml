@@ -1,0 +1,62 @@
+name: Checks
+
+on:
+  push:
+    # README.md is not here, because the smoke tests compare its example with the program.
+    paths-ignore:
+      - docs/**
+      - AGENTS.md
+
+permissions:
+  contents: read
+
+# A newer push to a branch cancels the older run, because it contains the older commits.
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Checks
+    # The window and the installer need Apple Silicon. This is the oldest macOS that
+    # Dromograph supports. GitHub removes the image on 29 November 2027.
+    runs-on: macos-15
+    # This does not count the wait for a runner. GitHub cancels a job after about
+    # 15 minutes without one: https://github.com/actions/runner-images/issues/15291
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        # The version is also in package.blood. The hash is from SHA256SUMS.txt of the release.
+        env:
+          VERSION: 0.0.23
+          SHA256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-macos-arm64.tar.gz"
+          echo "$SHA256  $archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Test
+        run: blood test
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build
+        run: blood build
+
+      - name: Smoke tests
+        run: python3 tests/smoke.py
