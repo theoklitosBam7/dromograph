@@ -67,6 +67,8 @@ priv fn unexpected() -> Refusal { Refusal { message: "gh gave an answer that Dro
 /// The names of the workflows in the repository of the current directory.
 pub fn workflow_names() -> Vec<str> needs { std.sys.Process } fails { Refusal } {
     let reply = gh_text(["workflow", "list", "--limit", "100", "--json", "name,path"])?
+    // Without workflows, gh prints nothing instead of an empty list.
+    if reply.trim().is_empty() { return [] }
     let all = std.json.decode<Vec<Listed>>(reply) catch { std.json.Bad { .. } => fail unexpected() }
     let names: Vec<str> = []
     // GitHub's own workflows, such as Dependabot, have no file to read.

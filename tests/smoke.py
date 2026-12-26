@@ -100,7 +100,8 @@ with open({str(asked)!r}, "a") as log: log.write(json.dumps(a) + "\\n")
 if os.environ.get("BROKEN"): sys.exit("HTTP 401: Bad\\x1b[31m credentials")
 files = Path({str(Path("examples").absolute())!r})
 runs = [{{"databaseId": 1003, "attempt": 2}}, {{"databaseId": 1001, "attempt": 1}}, {{"databaseId": 1002, "attempt": 2}}]
-if a[0] == "workflow":
+if a[0] == "workflow" and os.environ.get("NONE"): sys.exit()
+elif a[0] == "workflow":
     print(json.dumps([{{"name": "CI", "path": ".github/workflows/my ci.yml"}}, {{"name": "Bot", "path": "dynamic/bot"}}]))
 elif "--created" in a: print(json.dumps(runs[1:2] if a[-1] == "<2026-01-06" else runs[2:] if a[-1] == ">=2026-01-06" else []))
 elif a[0] == "run": print(json.dumps(runs[:1] if "Rerun" in a else runs[1:] if "completed" in a else runs))
@@ -114,7 +115,7 @@ else: sys.exit("unknown request")
 ''')
     Path(fake, "gh").chmod(0o755)
     github = lambda *args, **env: sp.run(["./dromograph", "github", *args], env={"PATH": str(fake), **env}, capture_output=True, timeout=20)
-    assert github().stdout == b"CI\n"
+    assert github().stdout == b"CI\n" and refused(github(NONE="1"), b"This repository has no workflows.")
     asked.unlink()
     kept = Path(root, "kept.json")
     hostile = "C$(touch x); `I`"
