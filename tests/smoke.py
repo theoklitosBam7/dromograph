@@ -12,9 +12,11 @@ import tempfile
 import termios
 from pathlib import Path
 
+# Seconds before a command counts as stuck. A small CI runner needs more than 10 for the largest request.
+PATIENCE = 60
 demo = Path("examples/demo.json").read_bytes()
 def cli(*args):
-    return sp.run(["./dromograph", *args], capture_output=True, timeout=10)
+    return sp.run(["./dromograph", *args], capture_output=True, timeout=PATIENCE)
 
 def refused(p, reason):
     """Errors go to stderr only, so redirected output never contains them."""
@@ -35,7 +37,7 @@ with tempfile.TemporaryDirectory() as root:
         assert link.is_symlink() and hard.samefile(source)
     out = Path(root, "trace")
     writers = [sp.Popen(["./dromograph", "run", source, out], stdout=sp.DEVNULL, stderr=sp.DEVNULL) for _ in range(6)]
-    assert sorted(p.wait(timeout=10) for p in writers) == [0,2,2,2,2,2]
+    assert sorted(p.wait(timeout=PATIENCE) for p in writers) == [0,2,2,2,2,2]
     assert out.stat().st_mode & 0o077 == 0
     assert cli("replay", out).stdout == cli("run", source).stdout
     trace = json.loads(out.read_bytes())
@@ -82,7 +84,7 @@ with tempfile.TemporaryDirectory() as root:
     assert (bin_dir / "dromograph").stat().st_mode & 0o777 == 0o755
     empty = Path(root, "empty")
     empty.mkdir()
-    p = sp.run([bin_dir / "dromograph", "explain", "example"], cwd=empty, env={}, capture_output=True, timeout=10)
+    p = sp.run([bin_dir / "dromograph", "explain", "example"], cwd=empty, env={}, capture_output=True, timeout=PATIENCE)
     assert p.returncode == 0 and p.stdout == cli("explain", "example").stdout and p.stderr == b""
     (bin_dir / "dromograph").write_bytes(b"other program")
     p = install()
@@ -126,7 +128,7 @@ elif "runs/1001/" in a[3]: print((files / "actions-jobs.json").read_text())
 else: sys.exit("unknown request")
 ''')
     Path(fake, "gh").chmod(0o755)
-    github = lambda *args, **env: sp.run(["./dromograph", "github", *args], env={"PATH": str(fake), **env}, capture_output=True, timeout=20)
+    github = lambda *args, **env: sp.run(["./dromograph", "github", *args], env={"PATH": str(fake), **env}, capture_output=True, timeout=PATIENCE)
     assert github().stdout == b"CI\n" and refused(github(NONE="1"), b"This repository has no workflows.")
     asked.unlink()
     kept = Path(root, "kept.json")
@@ -197,7 +199,7 @@ else: sys.exit("unknown request")
     assert refused(github("CI", root + "/no", PATH=root), b"needs gh") and not Path(root, "no").exists()
     print("GitHub command passed")
     for stdin in (sp.DEVNULL, sp.PIPE):
-        p = sp.run(["./dromograph", "tui", source], stdin=stdin, capture_output=True, timeout=10)
+        p = sp.run(["./dromograph", "tui", source], stdin=stdin, capture_output=True, timeout=PATIENCE)
         assert p.returncode == 1 and p.stdout == b"" and b"tui needs a terminal" in p.stderr
     # Closing our side of the pseudo-terminal takes the terminal away from a running viewer.
     ours, theirs = pty.openpty()
@@ -210,7 +212,7 @@ else: sys.exit("unknown request")
             assert select.select([ours], [], [], 10)[0], "The terminal viewer did not draw"
             drawn += os.read(ours, 65536)
         os.close(ours)
-        _, errors = p.communicate(timeout=10)
+        _, errors = p.communicate(timeout=PATIENCE)
     finally:
         p.kill()
     assert p.returncode == 1 and b"stopped after a terminal error" in errors
@@ -229,7 +231,7 @@ init = request(1, "initialize", protocolVersion="2025-11-25", capabilities={},
 ready = dict(jsonrpc="2.0", method="notifications/initialized")
 def rpc(messages):
     payload = "".join((m if isinstance(m, str) else json.dumps(m)) + "\n" for m in messages)
-    p = sp.run(["./dromograph","mcp"], input=payload, text=True, capture_output=True, timeout=10)
+    p = sp.run(["./dromograph","mcp"], input=payload, text=True, capture_output=True, timeout=PATIENCE)
     assert p.returncode == 0, p.stderr
     replies = [json.loads(s) for s in p.stdout.splitlines()]
     assert all(r["jsonrpc"] == "2.0" for r in replies)
@@ -451,7 +453,7 @@ with tempfile.TemporaryDirectory() as root:
     odd = dict(example, tasks=[dict(t, id=hostile if t["id"] == "build" else t["id"], deps=[hostile if d == "build" else d for d in t["deps"]]) for t in example["tasks"]])
     shop.write_text(json.dumps(odd))
     command = cli("improve",shop,hostile,"runner=at-once").stdout.decode().splitlines()[-1]
-    ran = sp.run(["sh","-c",command], cwd=root, env=dict(os.environ, PATH=os.getcwd() + ":" + os.environ["PATH"]), capture_output=True, timeout=10)
+    ran = sp.run(["sh","-c",command], cwd=root, env=dict(os.environ, PATH=os.getcwd() + ":" + os.environ["PATH"]), capture_output=True, timeout=PATIENCE)
     assert ran.returncode == 0 and not Path(root,"hacked").exists(), (command, ran.stderr)
     assert f"includes your changes: {hostile} gets a runner at once; " in ran.stdout.decode()
     # For a pull request. Every name is in a code span, where GitHub notifies nobody and links nothing.
