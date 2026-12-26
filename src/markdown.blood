@@ -1,0 +1,38 @@
+namespace dromograph
+
+// Reports to paste into a pull request. The names in them come from other people's
+// files, and GitHub notifies a person for "@name" and links "#12" in normal text. It does
+// neither in code, so every name becomes a code span.
+
+/// `text` as a code span, which can itself contain backticks.
+pub fn code_span(text: str) -> str {
+    let fence = "`"
+    while text.contains(fence) { fence.push("`") }
+    if fence.len() == 1 { "`$text`" } else { "$fence $text $fence" }
+}
+
+/// `f` with every name as a code span, to write sentences with. Never simulate it,
+/// because the names are part of the random draws.
+pub fn marked_flow(f: Flow) -> Flow {
+    let result = f.clone()
+    for j in mut result.tasks {
+        j.id = code_span(j.id)
+        j.deps = j.deps.map { id => code_span(id) }
+    }
+    if result.source is .Some(from) {
+        if !from.branch.is_empty() { result.source = .Some(Source { branch: code_span(from.branch), ..from.clone() }) }
+    }
+    move result
+}
+
+/// `edits` with every name as a code span, to use with a marked flow.
+pub fn marked_edits(edits: Vec<Edit>) -> Vec<Edit> { edits.map { e => Edit { skipped: e.skipped.map({ id => code_span(id) }), ..e.clone() } } }
+
+/// One row of a table. A "|" would end its cell, even in a code span.
+pub fn markdown_row(cells: Vec<str>) -> str { "| ${std.text.join(cells.map({ cell => cell.replace("|", "\\|") }), " | ")} |\n" }
+
+/// What the report is about, and that nothing ran.
+pub fn markdown_title(f: Flow, file: str) -> str {
+    let from = origin(marked_flow(f))
+    "### ${code_span(title(f, file))}, simulated\n\n${if from.is_empty() { "" } else { "$from. " }}Dromograph simulated $TRIES tries for each result and ran no jobs.\n\n"
+}

@@ -454,6 +454,30 @@ with tempfile.TemporaryDirectory() as root:
     ran = sp.run(["sh","-c",command], cwd=root, env=dict(os.environ, PATH=os.getcwd() + ":" + os.environ["PATH"]), capture_output=True, timeout=10)
     assert ran.returncode == 0 and not Path(root,"hacked").exists(), (command, ran.stderr)
     assert f"includes your changes: {hostile} gets a runner at once; " in ran.stdout.decode()
+    # For a pull request. Every name is in a code span, where GitHub notifies nobody and links nothing.
+    p = cli("what-if","example","build","runner=at-once","format=markdown").stdout.decode()
+    assert p.startswith("### `octo-org/shop · CI`, simulated\n\nBased on run 1001 and its history, 2026-01-05, branch `feature/search`. ") and "ran no jobs" in p
+    assert "\n|  | now | changed |\n| --- | --- | --- |\n| tries that pass | 42.5% | 65.1% |\n" in p and "\n- Fix first: `Test on windows-latest` fails" in p
+    name = "@me `` #1 `"
+    odd = json.loads(json.dumps(example).replace('"build"', json.dumps(name)))
+    odd["source"]["branch"] = "@me"
+    shop.write_text(json.dumps(odd))
+    plain, p = (cli("what-if",shop,name,"runner=at-once","Browser","skip=@me",*last).stdout.decode() for last in ((), ("format=markdown",)))
+    assert f"What if ``` {name} ``` gets a runner at once; `Browser tests` does not need ``` {name} ```?" in p and "branch `@me`." in p
+    # The names are part of the draws, so the marks must not change a result.
+    assert re.findall(r"\d+\.\d%|\d+ min", plain) == re.findall(r"\d+\.\d%|\d+ min", p)
+    # The lists of improve, for an issue: the rows of the plain text, without the path of the file.
+    for made in ((), (name,"runner=at-once","skip=changes")):
+        plain, p = (cli("improve",shop,*made,*last).stdout.decode() for last in ((), ("format=markdown",)))
+        rows = [line.strip("| ").split(" | ") for line in p.splitlines() if re.match(r"\| (\d|pass)", line)]
+        texts = [re.split(" {2,}", line.strip()) for line in plain.splitlines() if re.match(r" +(\d+\.\d% |pass  )", line)]
+        assert len(rows) > 5 and [row[:5] for row in rows] == [text[:5] for text in texts], p
+        assert [row[5].replace("``` ", "").replace(" ```", "").replace("`", "").replace("these changes", "your changes") for row in rows] == [text[5].replace("`", "") for text in texts], p
+        assert f"| ``` {name} ``` takes 50% of its time |\n" in p and f"| `Browser tests` does not need ``` {name} ``` |\n" in p
+        assert "my shop" not in p and "dromograph " not in p and "\n| ---: | ---: | ---: | ---: | ---: | --- |\n" in p
+    assert f"This includes these changes: ``` {name} ``` gets a runner at once and does not need `changes`.\n" in p
+    for args in (("explain","example"), ("tries","example"), ("github","CI"), ("run",)):
+        assert refused(cli(*args,"format=markdown"), b"works only with what-if, improve and since=DAY"), args
     for args, reason in [(("build",), b"Nothing changes in build"), (("build","time=50%","Lint"), b"Nothing changes in Lint"),
                          (("build","runer=at-once"), b"not a change, and no job matches"), (("build","time=50%","test on"), b"More than one job")]:
         for command in ("improve","what-if"):
@@ -556,6 +580,14 @@ with tempfile.TemporaryDirectory() as root:
     assert b"runs started         2026-01-05 to 2026-01-05   2026-01-06 to 2026-01-06\n" in p.stdout
     assert b"      0 of 1      1 of 2   build\n" in p.stdout and b"fewer than 30 runs" in p.stdout
     assert b"both periods use all of them: Lint, Browser tests, publish / upload\n" in p.stdout
+    # The same for a pull request, with a job name that could end a table cell and notify a person.
+    named = []
+    for file in (*example[1:], recorded):
+        named.append(Path(root, "named-" + Path(file).name))
+        named[-1].write_text(Path(file).read_text().replace("Test on ", "T|`@me` "))
+    text = cli("actions", *named, "since=2026-01-06", "format=markdown").stdout.decode()
+    assert "\n| before | since | job |\n| --- | --- | --- |\n| 0 of 1 | 1 of 2 | `build` |\n| 0 of 1 | 1 of 2 | `` T\\|`@me` windows-latest `` |\n" in text, text
+    assert "\n|  | before 2026-01-06 | since 2026-01-06 |\n" in text and "use all of them: `Lint`, `Browser tests`, `publish / upload`\n" in text
     # A rerun on a later day belongs to the day on which its run started.
     later = Path(root, "later.json")
     later.write_text(json.dumps(dict(rerun, jobs=[{k: v.replace("2026-01-06", "2026-01-07") if j["run_attempt"] == 2 and isinstance(v, str) else v

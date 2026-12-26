@@ -59,7 +59,7 @@ priv fn failed_of(j: Job) -> str {
 }
 
 /// What `since=` prints below the title.
-pub fn period_report(found: Import, day: str) -> str needs { std.tasks.Tasks } fails { Refusal } {
+pub fn period_report(found: Import, day: str, markdown: bool) -> str needs { std.tasks.Tasks } fails { Refusal } {
     let old = period(found, day, false)
     let new = period(found, day, true)
     if old.runs == 0 && new.runs == 0 { fail Refusal { message: "There are no recorded runs to compare. Give the job lists of more runs." } }
@@ -72,24 +72,31 @@ pub fn period_report(found: Import, day: str) -> str needs { std.tasks.Tasks } f
     rows[0].before.push(" from ${counted(old.runs)}")
     rows[0].after.push(" from ${counted(new.runs)}")
     rows.push(Compared { name: "runs started", before: "${old.first} to ${old.last}", after: "${new.first} to ${new.last}" })
-    let result = compared_table(rows, "before $day", "since $day")
+    let result = compared_table(rows, "before $day", "since $day", markdown)
     if std.num.min(old.runs, new.runs) < FEW { result.push("\nA period has fewer than $FEW runs, so a difference can be chance.\n") }
 
+    let shared = shared_jobs(found, day)
+    if markdown {
+        old.flow = marked_flow(old.flow)
+        new.flow = marked_flow(new.flow)
+        shared = shared.map { id => code_span(id) }
+    }
+    let item = if markdown { "- " } else { "  " }
     result.push("\nBefore $day:\n")
-    for line in fix_lines(old.flow, focus_old) { result.push("  $line\n") }
+    for line in fix_lines(old.flow, focus_old) { result.push("$item$line\n") }
     result.push("\nSince $day:\n")
-    for line in fix_lines(new.flow, focus_new) { result.push("  $line\n") }
+    for line in fix_lines(new.flow, focus_new) { result.push("$item$line\n") }
 
     let table = ""
     for i in 0..old.flow.tasks.len() {
         let was = old.flow.tasks[i]
         let now = new.flow.tasks[i]
         if !has_lost(was) && !has_lost(now) { continue }
-        table.push("${pad(failed_of(was), 12)}${pad(failed_of(now), 12)}   ${was.id}\n")
+        table.push(if markdown { markdown_row([failed_of(was), failed_of(now), was.id.clone()]) } else { "${pad(failed_of(was), 12)}${pad(failed_of(now), 12)}   ${was.id}\n" })
     }
-    if !table.is_empty() { result.push("\nRecorded attempts that failed:\n${pad("before", 12)}${pad("since", 12)}   job\n$table") }
+    let head = if markdown { "\n| before | since | job |\n| --- | --- | --- |\n" } else { "${pad("before", 12)}${pad("since", 12)}   job\n" }
+    if !table.is_empty() { result.push("\nRecorded attempts that failed:\n$head$table") }
 
-    let shared = shared_jobs(found, day)
     if !shared.is_empty() { result.push("\nThese jobs have attempts to repeat in one period only, so both periods use all of them: ${listed(shared)}\n") }
     result.push("\nBoth columns simulate the jobs and needs of the same run. The rates are estimates.\nDays are in UTC.\n")
     move result

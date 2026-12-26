@@ -8,6 +8,7 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 - [What to fix first](#what-to-fix-first)
 - [Change one job](#change-one-job)
 - [Find the best change](#find-the-best-change)
+- [Pull request reports](#pull-request-reports)
 - [GitHub Actions import](#github-actions-import)
 - [Flow files](#flow-files)
 - [Trace output policy](#trace-output-policy)
@@ -197,6 +198,22 @@ Read the lists as a place to start:
 - **The savings do not add up.** Each change is tested alone. After you make one, another job can take its place, so run `improve` again with that change.
 
 The command simulates 1,000 tries for each change. A workflow with 77 jobs and 229 changes takes about 1 second. Thousands of needs can take 20 seconds.
+
+## Pull request reports
+
+Write `format=markdown` as the last argument to get a report that you can paste into a pull request or an issue. It works with three commands:
+
+```sh
+dromograph improve flow.json format=markdown
+dromograph what-if flow.json build runner=at-once format=markdown
+dromograph github "CI" since=2026-12-22 format=markdown
+```
+
+Use `improve` in an issue, to discuss which change to make. Use `what-if` in the pull request that makes a change, to show what you expect from it. Use `since=DAY` after the merge, with the day of the merge, to show what happened. `actions` accepts it too, after [`since=DAY`](#compare-two-periods).
+
+The report has the same results as the plain text, with tables. For `improve`, it leaves out the commands to run next, because they contain the path of your file. Its title says that they are simulated. Dromograph only prints it, so copy it with `| pbcopy`, or post it yourself with `| gh pr comment --body-file -` or `| gh issue create --title "TITLE" --body-file -`. It names your repository, branch and jobs, so check it before you share it.
+
+Job and branch names are shown as code. GitHub therefore notifies nobody if a name contains `@someone`, and makes no link from `#12`.
 
 ## GitHub Actions import
 

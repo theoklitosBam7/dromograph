@@ -43,6 +43,9 @@ priv const USAGE: str = """
       help [github]       print this text, or how to import GitHub runs by hand
       version             print the version
 
+    For a report to paste into a pull request or an issue, write format=markdown at the
+    end of what-if or improve, or after since=2026-12-22.
+
     FLOW is a flow file: JSON that describes a workflow, as github and example write it.
     RUN is a flow file or a saved trace. Both can be the word example. Workflows are
     simulated and never run. Only github uses the network, through gh, and only to read.
@@ -115,8 +118,13 @@ priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, ui.WindowHost } fails { std.sys.IoError, std.json.Bad, Refusal } {
-    if !a.is_empty() && a[0] == "github" && a.len() <= 3 { return github(a)? }
+priv fn cli(given: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.sys.Env, std.sys.Process, ui.WindowHost } fails { std.sys.IoError, std.json.Bad, Refusal } {
+    let markdown = given.len() > 1 && given[given.len() - 1] == "format=markdown"
+    let a = given.slice(0, given.len() - (if markdown { 1 } else { 0 }))
+    if markdown && a[0] != "what-if" && a[0] != "improve" && !((a[0] == "github" || a[0] == "actions") && a[a.len() - 1].starts_with("since=")) {
+        return refuse("format=markdown works only with what-if, improve and since=DAY. Write it last.")
+    }
+    if !a.is_empty() && a[0] == "github" && a.len() <= 3 { return github(a, markdown)? }
     if a.len() == 1 {
         if a[0] == "mcp" { return serve() }
         if a[0] == "help" || a[0] == "--help" || a[0] == "-h" {
@@ -144,7 +152,7 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
         let since = since_day(a[a.len() - 1])?
         let history: Vec<str> = []
         for i in 3..a.len() - (if since.is_some() { 1 } else { 0 }) { history.push(read_file(a[i])?) }
-        if since is .Some(day) { return periods(read_file(a[1])?, read_file(a[2])?, history, day)? }
+        if since is .Some(day) { return periods(read_file(a[1])?, read_file(a[2])?, history, day, markdown)? }
         return actions(read_file(a[1])?, read_file(a[2])?, history)?
     }
     if !a.is_empty() && a[0] == "what-if" && a.len() < 4 {
@@ -153,15 +161,15 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     if a.len() >= 4 && a[0] == "what-if" {
         let t = open_run(a[1])?
         let edits = parse_edits(t.flow, a.slice(2, a.len()))?
-        print_title(t, file_name(a[1]))?
-        std.sys.Stdio.write_out(what_if_report(t, edits))?
+        print_title(t, file_name(a[1]), markdown)?
+        std.sys.Stdio.write_out(what_if_report(t, edits, markdown))?
         return 0
     }
     if a.len() >= 2 && a[0] == "improve" {
         let t = open_run(a[1])?
         let made = if a.len() == 2 { [] } else { parse_edits(t.flow, a.slice(2, a.len()))? }
-        print_title(t, file_name(a[1]))?
-        std.sys.Stdio.write_out(improve_report(t, made, a[1]))?
+        print_title(t, file_name(a[1]), markdown)?
+        std.sys.Stdio.write_out(improve_report(t, made, a[1], markdown))?
         return 0
     }
     let viewer = a.len() > 1 && (a[0] == "tui" || a[0] == "gui")
@@ -207,17 +215,17 @@ priv fn actions(workflow: str, listing: str, history: Vec<str>) -> u8 needs { st
 }
 
 // Compare the runs before a day with those since, in place of a flow file.
-priv fn periods(workflow: str, listing: str, history: Vec<str>, day: str) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Refusal } {
+priv fn periods(workflow: str, listing: str, history: Vec<str>, day: str, markdown: bool) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Refusal } {
     let found = import_actions(workflow, listing, history, .Some(day.clone()))?
-    let report = period_report(found, day)?
+    let report = period_report(found, day, markdown)?
     for warning in found.warnings { std.sys.Stdio.eprintln("Warning: $warning") }
-    print_title(Trace { version: VERSION, flow: found.flow.clone(), events: [] }, "GitHub Actions run")?
+    print_title(Trace { version: VERSION, flow: found.flow.clone(), events: [] }, "GitHub Actions run", markdown)?
     std.sys.Stdio.write_out(report)?
     0
 }
 
 // List the workflows, or import one and open it. Given a file, save it there instead.
-priv fn github(a: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError, Refusal } {
+priv fn github(a: Vec<str>, markdown: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError, Refusal } {
     if a.len() == 1 {
         let names = workflow_names()?
         if names.is_empty() { return refuse("This repository has no workflows.") }
@@ -228,7 +236,7 @@ priv fn github(a: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sy
     let since: Option<str> = if a.len() == 3 { since_day(a[2])? } else { .None }
     if since is .Some(day) {
         let found = download(a[1], since)?
-        return periods(found.workflow, found.jobs, found.history, day)?
+        return periods(found.workflow, found.jobs, found.history, day, markdown)?
     }
     let taken = "Choose a new file in a directory you can write to."
     if a.len() == 3 && std.sys.Fs.exists(a[2])? { return refuse("${clean(a[2])} exists. $taken") }
@@ -250,7 +258,8 @@ priv fn print_events(t: Trace) needs { std.sys.Stdio } fails { std.sys.IoError }
 }
 
 // What the report is about, before any numbers.
-priv fn print_title(t: Trace, file: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn print_title(t: Trace, file: str, markdown: bool = false) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if markdown { return std.sys.Stdio.write_out(markdown_title(t.flow, file))? }
     let from = origin(t.flow)
     std.sys.Stdio.write_out("${title(t.flow, file)}\n${if from.is_empty() { "" } else { "$from\n" }}\n")?
 }

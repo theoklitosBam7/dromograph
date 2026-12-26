@@ -108,6 +108,12 @@ dromograph what-if example build runner=at-once
 
 You can also change the time of a job, remove its failures, or skip a job it needs. To change several jobs, write each one with its changes. See [Change one job](docs/reference.md#change-one-job).
 
+To show the result in a pull request, add `format=markdown` at the end and paste the output there. This also works with `improve`, for example for an issue, and after `since=2026-12-22`:
+
+```sh
+dromograph what-if example build runner=at-once format=markdown | pbcopy
+```
+
 ## Main commands
 
 | Command | Result |

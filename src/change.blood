@@ -58,7 +58,7 @@ priv fn listed_with(parts: Vec<str>, last: str) -> str {
 
 /// The job and its changes as a statement, such as "build takes 50% of its time". Names
 /// lose their middle if they are longer than `width`.
-pub fn statement(j: Job, e: Edit, width: u64 = ID_MAX) -> str {
+pub fn statement(j: Job, e: Edit, width: u64 = std.u64.MAX) -> str {
     let parts: Vec<str> = []
     if e.time != 100 { parts.push("takes ${e.time}% of its time") }
     if e.at_once { parts.push("gets a runner at once") }
@@ -192,7 +192,12 @@ pub fn changed_flow(f: Flow, edits: Vec<Edit>) -> Flow {
 }
 
 /// The rows as a table with two named columns.
-pub fn compared_table(rows: Vec<Compared>, first: str, second: str) -> str {
+pub fn compared_table(rows: Vec<Compared>, first: str, second: str, markdown: bool) -> str {
+    if markdown {
+        let result = "${markdown_row(["", first.clone(), second.clone()])}| --- | --- | --- |\n"
+        for row in rows { result.push(markdown_row([row.name.clone(), row.before.clone(), row.after.clone()])) }
+        return move result
+    }
     let left: u64 = 0
     let middle = first.len()
     for row in rows {
@@ -205,17 +210,22 @@ pub fn compared_table(rows: Vec<Compared>, first: str, second: str) -> str {
 }
 
 /// What `what-if` prints below the title.
-pub fn what_if_report(t: Trace, edits: Vec<Edit>) -> str needs { std.tasks.Tasks } {
+pub fn what_if_report(t: Trace, edits: Vec<Edit>, markdown: bool = false) -> str needs { std.tasks.Tasks } {
     let changed = changed_flow(t.flow, edits)
     let before = odds(t.flow, tries(t.flow, t.version))
     let (all, focus) = survey(changed, t.version)
     let rows = compare(t.flow, before, odds(changed, all))
     let one = edits.len() == 1
-    let result = "${question(t.flow, edits)}\n\n${compared_table(rows, "now", "changed")}"
+    let asked = question(t.flow, edits)
+    if markdown {
+        asked = question(marked_flow(t.flow), marked_edits(edits))
+        changed = marked_flow(changed)
+    }
+    let result = "$asked\n\n${compared_table(rows, "now", "changed", markdown)}"
     if no_effect(rows) { result.push(if one { "\nThis change does not alter these results.\n" } else { "\nThese changes do not alter these results.\n" }) }
     if t.version == 1 { result.push("\nThis old trace has correlated failures, so these rates can mislead.\n") }
     result.push(if one { "\nAfter this change:\n" } else { "\nAfter these changes:\n" })
-    for line in fix_lines(changed, focus) { result.push("  $line\n") }
+    for line in fix_lines(changed, focus) { result.push("${if markdown { "- " } else { "  " }}$line\n") }
     result.push("\nEvery try keeps its random draws, so the difference comes from the ${if one { "change" } else { "changes" }}.\nThe rates are still estimates.\n")
     move result
 }
@@ -283,16 +293,28 @@ pub fn result_cells(f: Flow, o: Odds, g: Gain) -> Vec<str> {
 
 pub const NO_GAIN: Gain = Gain { saved: 0, sooner: 0, both: 0 }
 
-priv fn result_row(cells: Vec<str>, name: str) -> str {
+priv fn result_row(cells: Vec<str>, name: str, markdown: bool) -> str {
+    if markdown {
+        let all = cells.clone()
+        all.push(name.clone())
+        return markdown_row(all)
+    }
     let result = ""
     for i in 0..cells.len() { result.push(pad(cells[i], if i == 0 { 8 } else { 9 })) }
     "$result   $name\n"
 }
 
-priv fn result_table(f: Flow, now: Odds, start: str, best: Vec<Tested>) -> str {
-    let result = result_row(result_heads(), "change")
-    result.push(result_row(result_cells(f, now, NO_GAIN), start))
-    for one in best { result.push(result_row(result_cells(f, one.odds, one.gain), statement(f.tasks[one.edit.task], one.edit))) }
+priv fn result_table(f: Flow, now: Odds, start: str, best: Vec<Tested>, markdown: bool) -> str {
+    let result = if markdown { "\n" } else { "" }
+    result.push(result_row(result_heads(), "change", markdown))
+    if markdown { result.push("| ---: | ---: | ---: | ---: | ---: | --- |\n") }
+    result.push(result_row(result_cells(f, now, NO_GAIN), start, markdown))
+    let named = if markdown { marked_flow(f) } else { f.clone() }
+    for one in best {
+        let edits: Vec<Edit> = [one.edit.clone()]
+        if markdown { edits = marked_edits(edits) }
+        result.push(result_row(result_cells(f, one.odds, one.gain), statement(named.tasks[one.edit.task], edits[0]), markdown))
+    }
     move result
 }
 
@@ -359,7 +381,8 @@ pub fn tested_line(s: Search) -> str {
 
 /// What `improve` prints below the title: the best single changes, after a test of each.
 /// They come on top of the changes in `made`. `path` is the file, as the user wrote it.
-pub fn improve_report(t: Trace, made: Vec<Edit>, path: str) -> str needs { std.tasks.Tasks } {
+/// Markdown is for other people, so it leaves out the commands and that path.
+pub fn improve_report(t: Trace, made: Vec<Edit>, path: str, markdown: bool = false) -> str needs { std.tasks.Tasks } {
     let opened = t.flow
     let f = changed_flow(opened, made)
     let before = tries(f, t.version)
@@ -368,16 +391,24 @@ pub fn improve_report(t: Trace, made: Vec<Edit>, path: str) -> str needs { std.t
     s.advance(opened, f, made, before, t.version, s.edits.len())
 
     let result = "${pass_sentence(now)} ${finish_sentence(f, now)}".trim().clone()
-    if !made.is_empty() { result.push("\nThis includes your changes: ${statements(opened, made)}.") }
+    if !made.is_empty() {
+        let changes = if markdown { statements(marked_flow(opened), marked_edits(made)) } else { statements(opened, made) }
+        result.push("\nThis includes ${if markdown { "these" } else { "your" }} changes: $changes.")
+    }
     result.push("\n${tested_line(s)}\n")
     if t.version == 1 { result.push("This old trace has correlated failures, so these rates can mislead.\n") }
-    let start = if made.is_empty() { "now" } else { "with your changes" }
-    if !s.safer.is_empty() { result.push("\nMore tries pass:\n${result_table(f, now, start, s.safer)}") }
-    if !s.faster.is_empty() { result.push("\nPassing tries finish sooner:\n${result_table(f, now, start, s.faster)}") }
+    let start = if made.is_empty() { "now" } else if markdown { "with these changes" } else { "with your changes" }
+    if !s.safer.is_empty() { result.push("\nMore tries pass:\n${result_table(f, now, start, s.safer, markdown)}") }
+    if !s.faster.is_empty() { result.push("\nPassing tries finish sooner:\n${result_table(f, now, start, s.faster, markdown)}") }
     if s.safer.is_empty() && s.faster.is_empty() { return move result }
-    result.push("\n  pass: share of the $TRIES simulated tries that pass\n  saved: average time saved in the tries that pass now and after the change\n  sooner: share of those tries that finish sooner. If this is small, the average comes from a few slow tries\n  half, 95%: time within which that share of the passing tries finish\n")
+    let item = if markdown { "- " } else { "  " }
+    result.push("\n${item}pass: share of the $TRIES simulated tries that pass\n${item}saved: average time saved in the tries that pass now and after the change\n${item}sooner: share of those tries that finish sooner. If this is small, the average comes from a few slow tries\n${item}half, 95%: time within which that share of the passing tries finish\n")
     result.push("\n$TESTED_TIME% of its time is only a test value. Check how much time you can really save.\n")
     result.push("Dromograph does not know why a job needs another. Check that before you remove a need.\n")
+    if markdown {
+        result.push("The rates are estimates.\n")
+        return move result
+    }
     result.push("The rates are estimates. To look at one change: dromograph what-if FILE JOB CHANGE\n")
     let first = if s.safer.is_empty() { s.faster[0].edit.clone() } else { s.safer[0].edit.clone() }
     let next = made.filter { e => e.task != first.task }
