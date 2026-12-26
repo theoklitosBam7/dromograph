@@ -336,7 +336,12 @@ The optional list `made` holds changes that are already chosen, to one or more j
 
 Put the content of the flow file in `flow`. In both tools, `before` includes the changes in `made`. `what_if` then tests one more change, and `improve` looks for the best next one. To add changes one after another, put the `change` of a result in `made` and call `improve` again. Changes to the same job combine. A new `time` replaces the earlier one and always counts from the recorded time, so 50 and then 80 gives 80%. To go back to the recorded time, leave the earlier `time` out of `made`. A change that `made` already has is refused.
 
-The limits are 131,072 bytes per input line and 32 tasks. `simulate`, `explain` and `replay` accept up to 256 events, and `simulate` returns up to 48,000 bytes of trace.
+The tools accept the same workflows as the commands, with up to 128 tasks. These limits also apply:
+
+- An input line can have up to 1,048,576 bytes. That is enough for 128 tasks with 200 recorded attempts each, if the JSON has no extra spaces.
+- `simulate`, `explain` and `replay` accept up to 1,024 events.
+- `simulate` returns up to 48,000 bytes. A trace repeats the workflow with its recorded attempts, so an imported run is often too large. Use `explain` or `forecast` for it.
+- `improve` tests up to 2,000 changes, because the server answers one call at a time. Only a workflow with more than 1,600 needs has more. Use `what_if` for single changes, or the `improve` command, which has no such limit.
 
 The server supports clients that use the 2025-06-18 and 2025-11-25 handshakes, and stateless 2026-07-28 requests. To add it to a client, set the command to the absolute path of the program, such as `/Users/you/.local/bin/dromograph`, and the arguments to `["mcp"]`. You can also try it without a client:
 

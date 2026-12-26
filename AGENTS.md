@@ -32,7 +32,7 @@ Every command warns that it ignores `.blood/` as a store, which is harmless. Tha
 
 **Opened runs.** Viewers never modify an opened run. Changes go into the single what-if, which is always last in `readings`.
 
-**Limits.** Costs, units and budgets may be close to the `u64` maximum. Divide before multiplying, or use saturating arithmetic. A flow has at most 128 tasks, and `Members` in `engine.blood` has one bit for each, so raise both limits together.
+**Limits.** Costs, units and budgets may be close to the `u64` maximum. Divide before multiplying, or use saturating arithmetic. A flow has at most 128 tasks, and `Members` in `engine.blood` has one bit for each, so raise both limits together, with `maxItems` in the schemas in `protocol.blood`.
 
 **Network.** Only `github.blood` starts a program, and only through `ask`: `gh`, with a fixed set of reads, each argument on its own, a time limit and a size limit. The user must ask for it with `dromograph github`. Leave the sign-in to `gh`. `std.sys.Process` stays out of the `needs` of everything else except `cli` and `github` in `main.blood`, above all `serve`, because an agent controls the MCP input.
 

@@ -1,15 +1,18 @@
 namespace dromograph
 
 priv fn flow_schema() -> str {
-    r#"{"type":"object","properties":{"source":{"type":"object","properties":{"repository":{"type":"string","maxLength":200},"workflow":{"type":"string","maxLength":200},"run":{"type":"integer","minimum":0},"branch":{"type":"string","maxLength":200},"date":{"type":"string","maxLength":200}},"required":["repository","workflow","run","branch","date"],"additionalProperties":false},"seed":{"type":"integer","minimum":0},"workers":{"type":"integer","minimum":0},"capacity":{"type":"integer","minimum":0},"budget":{"type":"integer","minimum":0},"cancel":{"type":"integer","minimum":0},"tasks":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"id":{"type":"string","maxLength":100},"deps":{"type":"array","items":{"type":"string"},"maxItems":32},"ticks":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"cost":{"type":"integer","minimum":0},"timeout":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0},"fail_pct":{"type":"integer","minimum":0},"history":{"type":"array","maxItems":200,"items":{"type":"object","properties":{"wait":{"type":"integer","minimum":0},"run":{"type":"integer","minimum":0},"passed":{"type":"boolean"}},"required":["wait","run","passed"],"additionalProperties":false}}},"required":["id","deps","ticks","units","cost","timeout","retries","fail_pct"],"additionalProperties":false}}},"required":["seed","workers","capacity","budget","cancel","tasks"],"additionalProperties":false}"#
+    r#"{"type":"object","properties":{"source":{"type":"object","properties":{"repository":{"type":"string","maxLength":200},"workflow":{"type":"string","maxLength":200},"run":{"type":"integer","minimum":0},"branch":{"type":"string","maxLength":200},"date":{"type":"string","maxLength":200}},"required":["repository","workflow","run","branch","date"],"additionalProperties":false},"seed":{"type":"integer","minimum":0},"workers":{"type":"integer","minimum":0},"capacity":{"type":"integer","minimum":0},"budget":{"type":"integer","minimum":0},"cancel":{"type":"integer","minimum":0},"tasks":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"object","properties":{"id":{"type":"string","maxLength":100},"deps":{"type":"array","items":{"type":"string"},"maxItems":128},"ticks":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"cost":{"type":"integer","minimum":0},"timeout":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0},"fail_pct":{"type":"integer","minimum":0},"history":{"type":"array","maxItems":200,"items":{"type":"object","properties":{"wait":{"type":"integer","minimum":0},"run":{"type":"integer","minimum":0},"passed":{"type":"boolean"}},"required":["wait","run","passed"],"additionalProperties":false}}},"required":["id","deps","ticks","units","cost","timeout","retries","fail_pct"],"additionalProperties":false}}},"required":["seed","workers","capacity","budget","cancel","tasks"],"additionalProperties":false}"#
 }
 
+// The same as in the schema below.
+priv const EVENTS_MAX: u64 = 1024
+
 priv fn trace_schema() -> str {
-    r#"{"type":"object","properties":{"version":{"enum":[1,2,3]},"flow":"FLOW","events":{"type":"array","maxItems":256,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":0},"task":{"type":"integer","minimum":0},"attempt":{"type":"integer","minimum":0},"active":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"spent":{"type":"integer","minimum":0},"state":{"type":"string"}},"required":["tick","task","attempt","active","units","spent","state"],"additionalProperties":false}}},"required":["version","flow","events"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema())
+    r#"{"type":"object","properties":{"version":{"enum":[1,2,3]},"flow":"FLOW","events":{"type":"array","maxItems":1024,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":0},"task":{"type":"integer","minimum":0},"attempt":{"type":"integer","minimum":0},"active":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"spent":{"type":"integer","minimum":0},"state":{"type":"string"}},"required":["tick","task","attempt","active","units","spent","state"],"additionalProperties":false}}},"required":["version","flow","events"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema())
 }
 
 // The fields of one change, for `what_if` itself and for each entry of `made`.
-priv const CHANGE_FIELDS: str = r#""job":{"type":"string","maxLength":100},"time":{"type":"integer","minimum":10,"maximum":200},"at_once":{"type":"boolean"},"no_failures":{"type":"boolean"},"skip":{"type":"array","items":{"type":"string"},"maxItems":32}"#
+priv const CHANGE_FIELDS: str = r#""job":{"type":"string","maxLength":100},"time":{"type":"integer","minimum":10,"maximum":200},"at_once":{"type":"boolean"},"no_failures":{"type":"boolean"},"skip":{"type":"array","items":{"type":"string"},"maxItems":128}"#
 
 priv fn made_schema() -> str {
     r#"{"type":"array","items":{"type":"object","properties":{CHANGE},"required":["job"],"additionalProperties":false}}"#.replace("CHANGE", CHANGE_FIELDS)
@@ -172,47 +175,51 @@ priv fn improvements(f: Flow, best: Vec<Tested>) -> Vec<Improvement> {
     move all
 }
 
+// The server answers one call at a time, so a search must end within a few seconds.
+priv const CHANGES_MAX: u64 = 2000
+
 priv fn improve(q: Start) -> Improvements needs { std.tasks.Tasks } fails { Refusal } {
     let all = with_changes(q.flow, q.made)?
-    let before = tries(all.now, VERSION)
     let s = Search.open(all.opened, all.edits)
+    if s.edits.len() > CHANGES_MAX {
+        fail Refusal { message: "This workflow has ${s.edits.len()} possible changes, and improve tests at most $CHANGES_MAX. Test single changes with what_if, or run the command: dromograph improve FILE" }
+    }
+    let before = tries(all.now, VERSION)
     s.advance(all.opened, all.now, all.edits, before, VERSION, s.edits.len())
     Improvements { tries: TRIES, tested: s.tested, useless: s.useless, before: odds(all.now, before),
         more_pass: improvements(all.opened, s.safer), finish_sooner: improvements(all.opened, s.faster) }
 }
 
-priv fn flow_problem(f: Flow) -> str { if f.tasks.len() > 32 { "Maximum 32 tasks" } else { validate(f) } }
-
 priv fn handle(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.tasks.Tasks } fails { mcp.Error } {
     if call.name == "replay" {
         let t = call.decode<Trace>() ?? return mcp.Tool.Result.error("Invalid inline trace")
-        if t.flow.tasks.len() > 32 || t.events.len() > 256 || !replay_ok(t) {
+        if t.events.len() > EVENTS_MAX || !replay_ok(t) {
             return mcp.Tool.Result.error("Trace exceeds limits or does not replay")
         }
         return mcp.Tool.Result.structured(Verdict { valid: true })?
     }
     if call.name == "improve" {
         let q = call.decode<Start>() ?? return mcp.Tool.Result.error("Invalid inline workflow or change")
-        let problem = flow_problem(q.flow)
+        let problem = validate(q.flow)
         if problem != "" { return mcp.Tool.Result.error(problem) }
         let found = improve(q) catch { Refusal { message } => return mcp.Tool.Result.error(message) }
         return mcp.Tool.Result.structured(found)?
     }
     if call.name == "what_if" {
         let q = call.decode<Question>() ?? return mcp.Tool.Result.error("Invalid inline workflow or change")
-        let problem = flow_problem(q.flow)
+        let problem = validate(q.flow)
         if problem != "" { return mcp.Tool.Result.error(problem) }
         let found = answer(q) catch { Refusal { message } => return mcp.Tool.Result.error(message) }
         return mcp.Tool.Result.structured(found)?
     }
     let f = call.decode<Flow>() ?? return mcp.Tool.Result.error("Invalid inline workflow")
-    let problem = flow_problem(f)
+    let problem = validate(f)
     if problem != "" { return mcp.Tool.Result.error(problem) }
     if call.name == "validate" { return mcp.Tool.Result.structured(Verdict { valid: true })? }
     if call.name == "forecast" { return mcp.Tool.Result.structured(forecast(f))? }
     if call.name != "simulate" && call.name != "explain" { return mcp.Tool.Result.error("Unknown tool") }
     let events = simulate(f, VERSION)
-    if events.len() > 256 { return mcp.Tool.Result.error("Maximum 256 events") }
+    if events.len() > EVENTS_MAX { return mcp.Tool.Result.error("Maximum $EVENTS_MAX events") }
     let t = Trace { version: VERSION, flow: move f, events: move events }
     if call.name == "explain" { return mcp.Tool.Result.structured(explain(t))? }
     if std.json.encode(t).len() > 48000 { return mcp.Tool.Result.error("Trace exceeds 48000 bytes") }
@@ -231,7 +238,7 @@ pub fn serve() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
             mcp.Tool.new("replay", "Check an inline trace, version 1, 2 or 3.", mcp.Schema.parse(trace_schema())?)
         ])?
         let config = mcp.Session.Config.new("dromograph", "0.1.0")
-        config.max_message_bytes = 131072
+        config.max_message_bytes = 1048576 // 128 jobs with 200 recorded attempts each
         config.max_in_flight = 1
         let session = mcp.Session.new(move config, move catalog)?
         let runner = mcp.stdio.Runner.new()

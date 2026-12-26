@@ -185,10 +185,15 @@ def rpc(messages):
 past = [dict(wait=0, run=4, passed=True), dict(wait=3, run=2, passed=True), dict(wait=9, run=0, passed=False)]
 history = dict(flow, tasks=[dict(t, history=past) if t["id"] == "test" else t for t in flow["tasks"]])
 
+def wide(jobs, needs=0, **fields):
+    """A workflow with many jobs, each of which needs up to `needs` jobs before it."""
+    return dict(flow, workers=jobs, capacity=jobs, budget=10**9, tasks=[
+        dict(dict(flow["tasks"][0], id=f"job {i}", units=1, deps=[f"job {k}" for k in range(max(0, i - needs), i)]), **fields) for i in range(jobs)])
+
 r = rpc([init, ready, request(2,"tools/list"), call(3,"simulate",flow),
          call(4,"validate",flow), call(5,"replay",trace),
          call(6,"simulate",dict(flow,path="forbidden")),
-         call(7,"validate",dict(flow,tasks=flow["tasks"]*9)),
+         call(7,"validate",wide(129)),
          call(8,"validate",dict(flow,tasks=[dict(flow["tasks"][0],extra=True)])),
          call(9,"replay",dict(trace,version=4)), call(10,"explain",flow),
          call(11,"forecast",flow), call(12,"replay",json.loads(Path("tests/v1-trace.json").read_bytes())),
@@ -202,7 +207,7 @@ r = rpc([init, ready, request(2,"tools/list"), call(3,"simulate",flow),
          call(23,"what_if",dict(flow=history,job="lint",at_once=True)), call(24,"what_if",dict(flow=history,job="test",time=50,path="x")),
          call(25,"what_if",dict(flow=dict(flow,workers=0),job="test",time=50)),
          call(26,"improve",dict(flow=history)), call(27,"improve",dict(flow=dict(flow,workers=0))), call(28,"improve",dict(flow=flow,path="x")),
-         call(29,"improve",dict(flow=dict(flow,tasks=flow["tasks"]*9))), "{"])
+         call(29,"improve",dict(flow=wide(129))), "{"])
 assert r[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {t["name"] for t in r[2]["result"]["tools"]} == {"validate","simulate","explain","forecast","improve","what_if","replay"}
 assert r[3]["result"]["structuredContent"] == trace
@@ -305,6 +310,22 @@ assert second["more_pass"][0]["change"] == dict(job="Test on windows-latest", no
 assert second["before"] == both_made["before"] and second["more_pass"][0]["after"] == both_made["after"] and both_made["after"]["passed"] == 1000
 for i in (7, 8, *range(10, 15)):
     assert more[i]["result"]["isError"], i
+assert "more than 128 tasks" in r[7]["result"]["content"][0]["text"]
+# The largest workflow, with as many recorded attempts as a flow file can have.
+full = wide(128, history=[dict(wait=300 + i, run=1000 + i, passed=True) for i in range(200)])
+assert 900000 < len(json.dumps(full, separators=(",", ":"))) < 2**20
+largest = rpc([init, ready, *(json.dumps(call(i, name, args), separators=(",", ":")) for i, name, args in [
+    (2,"validate",full), (3,"forecast",full), (4,"explain",full), (5,"what_if",dict(flow=full, job="job 127", time=50)), (6,"improve",dict(flow=full)),
+    # 128 times and 1,800 needs are within 2,000 changes. 128 times and 2,023 needs are not.
+    (7,"improve",dict(flow=wide(128, 15))), (8,"improve",dict(flow=wide(128, 17))), (9,"what_if",dict(flow=wide(128, 17), job="job 127", time=50)),
+    # Every job fails 17 times, which gives far more than 1,024 events.
+    (10,"explain",wide(128, fail_pct=100, retries=16))])])
+for i in (2, 3, 4, 5, 6, 7, 9):
+    assert "isError" not in largest[i]["result"] or not largest[i]["result"]["isError"], i
+assert len(largest[3]["result"]["structuredContent"]["fix_first"]["jobs"]) == 128
+assert largest[7]["result"]["structuredContent"]["tested"] == 128 + sum(min(i, 15) for i in range(128))
+assert largest[8]["result"]["isError"] and "at most 2000" in largest[8]["result"]["content"][0]["text"]
+assert largest[10]["result"]["isError"] and "1024 events" in largest[10]["result"]["content"][0]["text"]
 assert r[None]["error"]["code"] == -32700
 meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28",
         "io.modelcontextprotocol/clientCapabilities":{}}
@@ -312,7 +333,7 @@ modern = rpc([request(1,"server/discover",_meta=meta),request(2,"tools/list",_me
               request(3,"tools/call",_meta=meta,name="simulate",arguments=flow)])
 assert modern[3]["result"]["structuredContent"] == trace
 assert rpc([]) == {}
-assert rpc(["x"*131073])[None]["error"]["code"] == -32600
+assert rpc(["x"*(2**20 + 1)])[None]["error"]["code"] == -32600
 print("MCP handshake, modern calls, invalid requests, EOF and CLI parity passed")
 
 import xml.etree.ElementTree as ET

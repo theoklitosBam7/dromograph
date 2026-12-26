@@ -85,7 +85,8 @@ pub fn validate(f: Flow) -> str {
         if from.repository.is_empty() || from.workflow.is_empty() { return "invalid source" }
     }
     let n = f.tasks.len()
-    if n == 0 || n > 128 || f.workers == 0 || f.capacity == 0 { return "invalid limits" }
+    if n > 128 { return "more than 128 tasks" }
+    if n == 0 || f.workers == 0 || f.capacity == 0 { return "invalid limits" }
     for i in 0..n {
         let j = f.tasks[i]
         if j.id.is_empty() || j.id.len() > ID_MAX || index_of(f, j.id) != i { return "invalid or duplicate id" }
