@@ -210,7 +210,7 @@ The flow file holds the names of the repository, workflow, branch and jobs, so c
 
 - It runs `gh`, which owns your sign-in. Dromograph never asks for your token and does not store it.
 - It only reads: the list of workflows, the list of runs, one run, its workflow file and the job lists. It changes nothing on GitHub and uploads nothing.
-- It starts `gh` directly and not through a shell, so a workflow or file name cannot run a command. Each request stops after 60 seconds or 8 MB. If GitHub has a server error, Dromograph asks for a job list up to three times.
+- It starts `gh` directly and not through a shell, so a workflow or file name cannot run a command. Each request stops after 60 seconds or 8 MB. If GitHub has a server error, Dromograph asks for a job list, or for the runs of a day, up to three times.
 - It runs the first `gh` in your `PATH`, as your shell does.
 - The other commands and the [MCP server](#mcp-tools) use no network and start no program.
 
@@ -266,7 +266,14 @@ dromograph actions ci.yml jobs.json runs/*.json since=2026-12-22
 
 The report starts with the pass rate of each period and the number of recorded runs behind it. Then it gives the finish times, the days on which the first and last runs started, what to fix first in each period, and the recorded attempts that failed.
 
-`github` reads up to 200 of the newest completed runs from before the day, and up to 200 since. If a workflow runs often, the second period can therefore start later than the day you gave. The row `runs started` shows the days. The largest download is about 400 requests and can take a few minutes. GitHub normally permits 5,000 requests in an hour.
+`github` reads up to 200 completed runs for each period. If a period has more, it chooses them like this and says so:
+
+- **Before the day**, it spreads 200 runs over the last 14 days. If the newest 200 already go back at least that far, it takes those.
+- **Since the day**, it spreads 200 runs over all days until the newest run.
+
+A day with more runs gives more of the 200. GitHub lists at most 1,000 runs for one search, so Dromograph searches each day separately. If more than 14 days have passed since the day, it searches 14 equal parts of that time. A part with more than 1,000 runs gives only its newest 1,000 to choose from.
+
+The row `runs started` shows the days. The largest download is about 700 requests and can take a few minutes. GitHub normally permits 5,000 requests in an hour.
 
 - **Both periods simulate the same run.** Its jobs and needs stay the same, and only the recorded attempts differ. The comparison does not show the effect of a job that you added, removed or renamed.
 - **A run belongs to the day on which it started**, in UTC. A rerun on a later day stays with its run.

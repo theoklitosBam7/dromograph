@@ -7,11 +7,16 @@ priv const REPLY_MAX: u64 = 8388608
 priv const REPLY_NS: u64 = 60000000000
 priv const RUNS_API: str = "repos/{owner}/{repo}/actions/runs"
 
+// The most runs that a comparison reads for one period, and the days before the chosen
+// one over which it spreads them.
+priv const PERIOD_RUNS: u64 = 200
+priv const SPREAD_DAYS: u64 = 14
+
 @derive(std.Json)
 priv struct Listed { name: str, path: str }
 
-@derive(std.Json, Copy)
-priv struct Candidate { databaseId: u64, attempt: u64 }
+@derive(std.Json)
+priv struct Candidate { databaseId: u64, attempt: u64, createdAt: str }
 
 @derive(std.Json)
 priv struct Commit { path: str, head_sha: str, workflow_id: u64 }
@@ -81,24 +86,63 @@ pub fn workflow_names() -> Vec<str> needs { std.sys.Process } fails { Refusal } 
 }
 
 // `created` limits the days on which the runs started, such as ">=2026-12-22".
-priv fn runs_of(name: str, status: str, limit: str, created: Option<str> = .None) -> Vec<Candidate> needs { std.sys.Process } fails { Refusal } {
-    let args: Vec<str> = ["run", "list", "--workflow", name.clone(), "--status", status.clone(), "--limit", limit.clone(), "--json", "databaseId,attempt"]
+priv fn list_call(name: str, status: str, limit: u64, created: Option<str> = .None) -> Vec<str> {
+    let args: Vec<str> = ["run", "list", "--workflow", name.clone(), "--status", status.clone(), "--limit", "$limit", "--json", "databaseId,attempt,createdAt"]
     if created is .Some(days) { args.push("--created"); args.push(days.clone()) }
-    let reply = gh_text(args)?
+    move args
+}
+
+priv fn candidates(reply: str) -> Vec<Candidate> fails { Refusal } {
     std.json.decode<Vec<Candidate>>(reply) catch { std.json.Bad { .. } => fail unexpected() }
+}
+
+priv fn day_number(date: str) -> i64 fails { Refusal } {
+    std.time.days_from_civil(std.time.parse_date(date[0..std.num.min(date.len(), 10)]) catch { std.Malformed { .. } => fail unexpected() })
+}
+
+// The runs of one period to compare. If the newest ones leave out a part of the period,
+// take as many from all of it: from `day` until now, or from the 14 days before `day`.
+priv fn period_runs(workflow: str, day: str, since: bool) -> Vec<Candidate> needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Refusal } {
+    let recent = candidates(gh_text(list_call(workflow, "completed", PERIOD_RUNS, .Some("${if since { ">=" } else { "<" }}$day")))?)?
+    if recent.len() < PERIOD_RUNS { return move recent }
+    let split = day_number(day)?
+    let from = if since { split } else { split - SPREAD_DAYS.to_i64() }
+    if !since && day_number(recent[recent.len() - 1].createdAt)? <= from { return move recent }
+    let days = if since { day_number(recent[0].createdAt)? - split + 1 } else { SPREAD_DAYS.to_i64() }
+
+    // GitHub lists at most 1,000 runs for one search, so ask for a part of the period at a time.
+    let parts = std.num.min(days, SPREAD_DAYS.to_i64())
+    let calls: Vec<Vec<str>> = []
+    for i in 0..parts {
+        let first = std.time.format_date(std.time.civil_from_days(from + i * days / parts))
+        let last = std.time.format_date(std.time.civil_from_days(from + (i + 1) * days / parts - 1))
+        calls.push(list_call(workflow, "completed", 1000, .Some("$first..$last")))
+    }
+    let all: Vec<Candidate> = []
+    for reply in move std.tasks.par_map_dynamic(calls, 1, ask_again) {
+        match move reply {
+            .Ok(text) => for one in candidates(text)? { all.push(one.clone()) }
+            .Err(problem) => fail problem
+        }
+    }
+    if all.len() <= PERIOD_RUNS { return move all }
+    std.sys.Stdio.eprintln("There are more than $PERIOD_RUNS runs ${if since { "since $day" } else { "in the $SPREAD_DAYS days before $day" }}, so this reads $PERIOD_RUNS spread over that time.")
+    let spread: Vec<Candidate> = []
+    for i in 0..PERIOD_RUNS { spread.push(all[i * all.len() / PERIOD_RUNS].clone()) }
+    move spread
 }
 
 // The newest run of a workflow that passed without a rerun.
 priv fn newest(name: str) -> u64 needs { std.sys.Process } fails { Refusal } {
     let shown = clean(name)
     if name.trim().is_empty() || name.starts_with("-") { fail Refusal { message: "\"$shown\" is not the name of a workflow or the ID of a run. To list the names, run: dromograph github" } }
-    for one in runs_of(name, "success", "100")? { if one.attempt == 1 { return one.databaseId } }
+    for one in candidates(gh_text(list_call(name, "success", 100))?)? { if one.attempt == 1 { return one.databaseId } }
     fail Refusal { message: "\"$shown\" has no recent run that passed without a rerun. To choose a run, find its ID with gh run list, then run: dromograph github ID" }
 }
 
 /// Read one run and up to 60 recent runs of the same workflow. `which` is the ID of
 /// the run, or the name of a workflow for its newest good run. With a day in `since`,
-/// read up to 200 runs from before that day and up to 200 since.
+/// read up to 200 runs from before that day and up to 200 since, as `period_runs` chooses them.
 pub fn download(which: str, since: Option<str>) -> Download needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Refusal } {
     let id: Option<u64> = try std.num.parse_u64(which)
     let run = if id is .Some(given) { given } else { newest(which)? }
@@ -117,8 +161,8 @@ pub fn download(which: str, since: Option<str>) -> Download needs { std.sys.Proc
 
     let finished: Vec<Candidate> = []
     if since is .Some(day) {
-        for created in ["<$day", ">=$day"] { for one in runs_of("${commit.workflow_id}", "completed", "200", .Some(created.clone()))? { finished.push(one) } }
-    } else { finished = runs_of("${commit.workflow_id}", "completed", "60")? }
+        for later in [false, true] { for one in period_runs("${commit.workflow_id}", day, later)? { finished.push(one.clone()) } }
+    } else { finished = candidates(gh_text(list_call("${commit.workflow_id}", "completed", 60))?)? }
     std.sys.Stdio.eprintln("Reading run $run and the jobs of ${finished.len()} ${if since.is_some() { "" } else { "recent " }}runs with gh...${if finished.len() > 100 { " This can take a few minutes." } else { "" }}")
     let calls: Vec<Vec<str>> = []
     for one in finished { calls.push(["api", "--method", "GET", "$RUNS_API/${one.databaseId}/jobs?per_page=100&filter=all"]) }

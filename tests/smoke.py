@@ -94,15 +94,27 @@ with tempfile.TemporaryDirectory() as root:
     asked = Path(root, "asked")
     Path(fake, "gh").write_text(f'''#!{sys.executable}
 import json, os, sys
+from datetime import date, timedelta
 from pathlib import Path
 a = sys.argv[1:]
 with open({str(asked)!r}, "a") as log: log.write(json.dumps(a) + "\\n")
 if os.environ.get("BROKEN"): sys.exit("HTTP 401: Bad\\x1b[31m credentials")
 files = Path({str(Path("examples").absolute())!r})
-runs = [{{"databaseId": 1003, "attempt": 2}}, {{"databaseId": 1001, "attempt": 1}}, {{"databaseId": 1002, "attempt": 2}}]
+runs = [{{"databaseId": run, "attempt": attempt, "createdAt": day + "T09:00:00Z"}} for run, attempt, day in ((1003, 2, "2026-01-07"), (1001, 1, "2026-01-05"), (1002, 2, "2026-01-06"))]
 if a[0] == "workflow" and os.environ.get("NONE"): sys.exit()
 elif a[0] == "workflow":
     print(json.dumps([{{"name": "CI", "path": ".github/workflows/my ci.yml"}}, {{"name": "Bot", "path": "dynamic/bot"}}]))
+elif "--created" in a and "MANY" in os.environ:
+    # A busy project: a number of runs for each day from 1 January. The ID holds the day and the place in it.
+    counts, limit = json.loads(os.environ["MANY"]), int(a[a.index("--limit") + 1])
+    first, last = a[-1].split("..") if ".." in a[-1] else ("", "9") if a[-1] == "" else (a[-1][2:], "9") if a[-1][0] == ">" else ("", a[-1][1:])
+    many = [{{"databaseId": 10000 * (d + 1) + k, "attempt": 1, "createdAt": str(date(2026, 1, 1) + timedelta(d)) + "T09:00:00Z"}} for d in range(len(counts)) for k in range(counts[d])]
+    print(json.dumps([one for one in reversed(many) if first <= one["createdAt"][:10] and (one["createdAt"][:10] <= last if ".." in a[-1] else one["createdAt"][:10] < last)][:limit]))
+elif "/jobs" in a[3] and int(a[3].split("/")[5]) >= 10000:
+    run = int(a[3].split("/")[5])
+    job = json.loads((files / "actions-history.json").read_text())["jobs"][0]
+    job = {{k: v.replace("2026-01-06", str(date(2026, 1, 1) + timedelta(run // 10000 - 1))) if isinstance(v, str) else v for k, v in job.items()}}
+    print(json.dumps(dict(total_count=1, jobs=[dict(job, id=run, run_id=run)])))
 elif "--created" in a: print(json.dumps(runs[1:2] if a[-1] == "<2026-01-06" else runs[2:] if a[-1] == ">=2026-01-06" else []))
 elif a[0] == "run": print(json.dumps(runs[:1] if "Rerun" in a else runs[1:] if "completed" in a else runs))
 elif "runs/404" in a[3]: sys.exit("gh: Not Found (HTTP 404)")
@@ -122,7 +134,7 @@ else: sys.exit("unknown request")
     assert github(hostile, kept).returncode == 0 and kept.read_bytes() == example.stdout
     assert kept.stat().st_mode & 0o077 == 0
     api = ["api", "--method", "GET"]
-    listed = ["--json", "databaseId,attempt"]
+    listed = ["--json", "databaseId,attempt,createdAt"]
     place = "repos/{owner}/{repo}/"
     requests = [json.loads(line) for line in asked.read_text().splitlines()]
     assert sorted(requests) == sorted([
@@ -144,6 +156,30 @@ else: sys.exit("unknown request")
     assert sorted(map(json.loads, asked.read_text().splitlines())) == sorted(
         [one for one in requests if one[0] == "api"] + [[*completed, "--created", "<2026-01-06"], [*completed, "--created", ">=2026-01-06"]])
     asked.unlink()
+    # A busy project, with 20 runs on each January day but 90 on the 25th, and 9 on each February day.
+    # The newest 200 would start on 25 January and 7 February, so both periods get runs from all their days.
+    def reads(counts):
+        p = github("1001", "since=2026-02-01", MANY=json.dumps(counts))
+        assert p.returncode == 0, p.stderr
+        calls = [json.loads(line) for line in asked.read_text().splitlines()]
+        asked.unlink()
+        ids = [int(c[3].split("/")[5]) for c in calls if "/jobs?per_page=100&filter=all" in c[-1]]
+        assert len(ids) == len(set(ids))
+        perday = [sum(i // 10000 == d + 1 for i in ids) for d in range(len(counts))]
+        return p, perday, sorted(c[-1] for c in calls if ".." in c[-1])
+    january = [20] * 24 + [90] + [20] * 6
+    busy, perday, spans = reads(january + [9] * 28)
+    assert len(spans) == 28 and spans[0] == "2026-01-18..2026-01-18" and spans[13] == "2026-01-31..2026-01-31"
+    assert spans[14] == "2026-02-01..2026-02-02" and spans[27] == "2026-02-27..2026-02-28"
+    assert sum(perday[:17]) == 0 and sum(perday[17:31]) == sum(perday[31:]) == 200
+    # Each day keeps its share of the runs: 200 of 350 before the day, and 200 of 252 since.
+    assert all(abs(n - january[d] * 200 / 350) <= 1 for d, n in enumerate(perday[:31]) if d >= 17), perday
+    assert all(5 <= n <= 9 for n in perday[31:]), perday
+    assert busy.stderr.count(b"so this reads 200 spread over that time") == 2
+    assert re.search(rb"runs started +2026-01-05 to 2026-01-31 +2026-02-01 to 2026-02-28\n", busy.stdout), busy.stdout
+    # The newest 200 already go back 14 days or more, and the other period has fewer: no search by day.
+    busy, perday, spans = reads([10] * 31 + [7] * 28)
+    assert not spans and perday == [0] * 11 + [10] * 20 + [7] * 28 and b"spread" not in busy.stderr
     # GitHub fails to answer now and then, so a job list gets three requests before the command stops.
     assert github("1001", "since=2026-01-06", BUSY="2").stdout == p.stdout
     asked.unlink()
