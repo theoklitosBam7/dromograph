@@ -382,6 +382,29 @@ with tempfile.TemporaryDirectory() as root:
     assert saved > 0 and lists[2].splitlines()[0] == "More tries pass:"
     assert [line.split()[:3] + line.split()[5:] for line in lists[2].splitlines()[3:]] == [["100.0%", str(saved), f"{sooner}%", *"test gets a runner at once".split()]]
     assert lists[3].splitlines()[0] == "Passing tries finish sooner:" and waits.read_bytes() == kept
+    # Several jobs: the first list of improve starts from the given changes, as the MCP tool does.
+    shop = Path(root,"my shop.json")
+    shop.write_text(json.dumps(example))
+    pair = cli("what-if",shop,"build","runner=at-once","windows","failures=none").stdout.decode()
+    assert "What if build gets a runner at once; Test on windows-latest never fails on a runner?" in pair
+    assert "42.5%         100.0%" in pair and "After these changes:" in pair
+    onward = cli("improve",shop,"build","runner=at-once").stdout.decode()
+    rows = [line.split("   ")[-1] for line in onward.splitlines() if line.endswith("with your changes") or "% " in line and ":" in line and line.startswith("  ")]
+    named = [one["summary"] for one in second["more_pass"] + second["finish_sooner"]]
+    assert [row for row in rows if row != "with your changes"] == named and rows.count("with your changes") == 2, rows
+    # The last line is a command that adds the first change. A shell must read hostile names as text.
+    hostile = "it's $(touch hacked) `x` \"!\" \\\\ *"
+    odd = dict(example, tasks=[dict(t, id=hostile if t["id"] == "build" else t["id"], deps=[hostile if d == "build" else d for d in t["deps"]]) for t in example["tasks"]])
+    shop.write_text(json.dumps(odd))
+    command = cli("improve",shop,hostile,"runner=at-once").stdout.decode().splitlines()[-1]
+    ran = sp.run(["sh","-c",command], cwd=root, env=dict(os.environ, PATH=os.getcwd() + ":" + os.environ["PATH"]), capture_output=True, timeout=10)
+    assert ran.returncode == 0 and not Path(root,"hacked").exists(), (command, ran.stderr)
+    assert f"includes your changes: {hostile} gets a runner at once; " in ran.stdout.decode()
+    for args, reason in [(("build",), b"Nothing changes in build"), (("build","time=50%","Lint"), b"Nothing changes in Lint"),
+                         (("build","runer=at-once"), b"not a change, and no job matches"), (("build","time=50%","test on"), b"More than one job")]:
+        for command in ("improve","what-if"):
+            if command == "improve" or len(args) > 1:
+                assert refused(cli(command,"example",*args), reason), (command, args)
     for args, reason in [((), b"at least one change. For example"), (("t",), b"at least one change. For example"),
                          (("t","time=50%"), b"More than one job"), (("gone\x1b","time=50%"), b'No job matches "gone?"'),
                          (("test","time=5%"), b"from 10% to 200%"), (("test","time=x"), b"is not a time"),

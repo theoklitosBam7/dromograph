@@ -16,11 +16,14 @@ priv const USAGE: str = """
       gui RUN...          open the macOS viewer
       tui RUN...          open the terminal viewer
       explain RUN         show what to fix first, and what decided the finish time
-      improve RUN         test changes to every job, and list those that help most
+      improve RUN [JOB CHANGE...]...
+                          test changes to every job, and list those that help most,
+                          on top of the changes you give
       tries RUN           simulate 1000 tries for each pool size and show how often they pass
-      what-if RUN JOB CHANGE...
-                          change one job, and compare all tries before and after. CHANGE is
-                          time=50%, runner=at-once, failures=none or skip="JOB"
+      what-if RUN JOB CHANGE... [JOB CHANGE...]...
+                          change one or more jobs, and compare all tries before and
+                          after. CHANGE is time=50%, runner=at-once, failures=none or
+                          skip="JOB"
       github              list the workflows of the repository you are in
       github NAME [FILE]  read the recent runs of that workflow with gh, and open the
                           window; with FILE, save a flow file there instead.
@@ -145,9 +148,16 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
     }
     if a.len() >= 4 && a[0] == "what-if" {
         let t = open_run(a[1])?
-        let edit = parse_edit(t.flow, a[2], a.slice(3, a.len()))?
+        let edits = parse_edits(t.flow, a.slice(2, a.len()))?
         print_title(t, file_name(a[1]))?
-        std.sys.Stdio.write_out(what_if_report(t, edit))?
+        std.sys.Stdio.write_out(what_if_report(t, edits))?
+        return 0
+    }
+    if a.len() >= 2 && a[0] == "improve" {
+        let t = open_run(a[1])?
+        let made = if a.len() == 2 { [] } else { parse_edits(t.flow, a.slice(2, a.len()))? }
+        print_title(t, file_name(a[1]))?
+        std.sys.Stdio.write_out(improve_report(t, made, a[1]))?
         return 0
     }
     let viewer = a.len() > 1 && (a[0] == "tui" || a[0] == "gui")
@@ -173,7 +183,7 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
             print_events(t)?
         }
         "replay" => print_events(read_trace(a[1], read_file(a[1])?)?)?
-        "explain" | "improve" | "tries" | "diagram" => return report(a[0], open_run(a[1])?, file_name(a[1]))?
+        "explain" | "tries" | "diagram" => return report(a[0], open_run(a[1])?, file_name(a[1]))?
         _ => return refuse(USAGE)
     }
     0
@@ -234,11 +244,6 @@ priv fn report(kind: str, t: Trace, file: str) -> u8 needs { std.sys.Stdio, std.
         std.sys.Stdio.write_out("${pass_sentence(now)} ${finish_sentence(t.flow, now)}".trim())?
         if t.version == 1 { std.sys.Stdio.write_out("\nThis old trace has correlated failures, so that rate can mislead.")? }
         std.sys.Stdio.write_out("\n${std.text.join(fix_lines(t.flow, focus), "\n")}\n\n${explanation(t, study(t))}\n${blame_table(t.flow, focus)}")?
-        return 0
-    }
-    if kind == "improve" {
-        print_title(t, file)?
-        std.sys.Stdio.write_out(improve_report(t))?
         return 0
     }
     if kind == "tries" {

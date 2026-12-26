@@ -67,12 +67,15 @@ pub fn statement(j: Job, e: Edit, width: u64 = ID_MAX) -> str {
     "${shorten(j.id, width)} ${listed_with(parts, "and")}"
 }
 
-/// The changes as one question. `f` is the flow without them.
-pub fn question(f: Flow, edits: Vec<Edit>) -> str {
+// All changes as one statement.
+priv fn statements(f: Flow, edits: Vec<Edit>) -> str {
     let jobs: Vec<str> = []
     for e in edits { jobs.push(statement(f.tasks[e.task], e)) }
-    "What if ${std.text.join(jobs, "; ")}?"
+    std.text.join(jobs, "; ")
 }
+
+/// The changes as one question. `f` is the flow without them.
+pub fn question(f: Flow, edits: Vec<Edit>) -> str { "What if ${statements(f, edits)}?" }
 
 /// One result over all tries, before and after a change.
 pub struct Compared { name: str, before: str, after: str }
@@ -117,29 +120,80 @@ priv fn after(text: str, start: str) -> Option<str> {
     if text.starts_with(start) { .Some(text[start.len()..text.len()].clone()) } else { .None }
 }
 
-/// Read the job and its changes from the arguments of `what-if`.
-pub fn parse_edit(f: Flow, job: str, changes: Vec<str>) -> Edit fails { Refusal } {
+// The place in `all` of the change to this job. A new job gets an empty one at the end.
+priv fn edit_place(mut all: Vec<Edit>, f: Flow, names: Vec<str>, job: str) -> u64 fails { Refusal } {
+    let task = index_of(f, find_name(names, job, "job")?)
+    for i in 0..all.len() { if all[i].task == task { return i } }
+    all.push(Edit { task })
+    all.len() - 1
+}
+
+/// Read one or more jobs, each followed by its changes, from the arguments of `what-if`
+/// and `improve`. A word that is not a change starts the next job.
+pub fn parse_edits(f: Flow, words: Vec<str>) -> Vec<Edit> fails { Refusal } {
     let names: Vec<str> = []
     for j in f.tasks { names.push(j.id.clone()) }
-    let e = Edit { task: index_of(f, find_name(names, job, "job")?) }
-    for one in changes {
-        if one == "runner=at-once" { e.at_once = true }
-        else if one == "failures=none" { e.no_failures = true }
+    let all: Vec<Edit> = []
+    let at = edit_place(mut all, f, names, words[0])?
+    for i in 1..words.len() {
+        let one = words[i]
+        if one == "runner=at-once" { all[at].at_once = true }
+        else if one == "failures=none" { all[at].no_failures = true }
         else if after(one, "skip=") is .Some(part) {
-            let id = find_name(f.tasks[e.task].deps, part, "need of ${f.tasks[e.task].id}")?
-            if !e.skipped.contains(id) { e.skipped.push(id) }
+            let j = f.tasks[all[at].task]
+            let id = find_name(j.deps, part, "need of ${j.id}")?
+            if !all[at].skipped.contains(id) { all[at].skipped.push(id) }
         } else if after(one, "time=") is .Some(percent) {
-            e.time = std.num.parse_u64(percent.replace("%", "")) catch { _ => fail Refusal { message: "\"${clean(one)}\" is not a time. Write a percentage, such as time=50%." } }
-        } else { fail Refusal { message: "\"${clean(one)}\" is not a change. Use time=50%, runner=at-once, failures=none or skip=\"JOB\"." } }
+            all[at].time = std.num.parse_u64(percent.replace("%", "")) catch { _ => fail Refusal { message: "\"${clean(one)}\" is not a time. Write a percentage, such as time=50%." } }
+        } else {
+            let wanted = std.text.ascii_lower_str(one)
+            if !names.any({ name => std.text.ascii_lower_str(name).contains(wanted) }) {
+                fail Refusal { message: "\"${clean(one)}\" is not a change, and no job matches it. A change is time=50%, runner=at-once, failures=none or skip=\"JOB\"." }
+            }
+            at = edit_place(mut all, f, names, one)?
+        }
     }
-    check_edit(f, e)?
-    e
+    for e in all {
+        if is_empty_edit(e) { fail Refusal { message: "Nothing changes in ${f.tasks[e.task].id}. Give at least one change after its name, such as time=50%." } }
+        check_edit(f, e)?
+    }
+    move all
+}
+
+// One word for the shell. Job names come from other people's files, so quote every
+// character that a shell could act on.
+priv fn shell_word(text: str) -> str {
+    let plain = !text.is_empty()
+    for c in text.chars() {
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+        if !letter && c != '-' && c != '_' && c != '.' && c != '/' { plain = false }
+    }
+    if plain { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
+}
+
+/// The changes as arguments that `parse_edits` reads.
+pub fn edit_words(f: Flow, edits: Vec<Edit>) -> str {
+    let words: Vec<str> = []
+    for e in edits {
+        words.push(shell_word(f.tasks[e.task].id))
+        if e.time != 100 { words.push("time=${e.time}%") }
+        if e.at_once { words.push("runner=at-once") }
+        if e.no_failures { words.push("failures=none") }
+        for id in e.skipped { words.push("skip=${shell_word(id)}") }
+    }
+    std.text.join(words, " ")
+}
+
+/// `f` with these changes, at most one for each job.
+pub fn changed_flow(f: Flow, edits: Vec<Edit>) -> Flow {
+    let result = f.clone()
+    for e in edits { result.tasks[e.task] = changed_job(f.tasks[e.task], e) }
+    move result
 }
 
 /// What `what-if` prints below the title.
-pub fn what_if_report(t: Trace, e: Edit) -> str needs { std.tasks.Tasks } {
-    let changed = t.flow.clone()
-    changed.tasks[e.task] = changed_job(t.flow.tasks[e.task], e)
+pub fn what_if_report(t: Trace, edits: Vec<Edit>) -> str needs { std.tasks.Tasks } {
+    let changed = changed_flow(t.flow, edits)
     let before = odds(t.flow, tries(t.flow, t.version))
     let (all, focus) = survey(changed, t.version)
     let rows = compare(t.flow, before, odds(changed, all))
@@ -149,13 +203,14 @@ pub fn what_if_report(t: Trace, e: Edit) -> str needs { std.tasks.Tasks } {
         left = std.num.max(left, row.name.len())
         middle = std.num.max(middle, row.before.len())
     }
-    let result = "${question(t.flow, [e.clone()])}\n\n${fit("", left)}   ${fit("now", middle)}   changed\n"
+    let one = edits.len() == 1
+    let result = "${question(t.flow, edits)}\n\n${fit("", left)}   ${fit("now", middle)}   changed\n"
     for row in rows { result.push("${fit(row.name, left)}   ${fit(row.before, middle)}   ${row.after}\n") }
-    if no_effect(rows) { result.push("\nThis change does not alter these results.\n") }
+    if no_effect(rows) { result.push(if one { "\nThis change does not alter these results.\n" } else { "\nThese changes do not alter these results.\n" }) }
     if t.version == 1 { result.push("\nThis old trace has correlated failures, so these rates can mislead.\n") }
-    result.push("\nAfter this change:\n")
-    for one in fix_lines(changed, focus) { result.push("  $one\n") }
-    result.push("\nEvery try keeps its random draws, so the difference comes from the change.\nThe rates are still estimates.\n")
+    result.push(if one { "\nAfter this change:\n" } else { "\nAfter these changes:\n" })
+    for line in fix_lines(changed, focus) { result.push("  $line\n") }
+    result.push("\nEvery try keeps its random draws, so the difference comes from the ${if one { "change" } else { "changes" }}.\nThe rates are still estimates.\n")
     move result
 }
 
@@ -228,9 +283,9 @@ priv fn result_row(cells: Vec<str>, name: str) -> str {
     "$result   $name\n"
 }
 
-priv fn result_table(f: Flow, now: Odds, best: Vec<Tested>) -> str {
+priv fn result_table(f: Flow, now: Odds, start: str, best: Vec<Tested>) -> str {
     let result = result_row(result_heads(), "change")
-    result.push(result_row(result_cells(f, now, NO_GAIN), "now"))
+    result.push(result_row(result_cells(f, now, NO_GAIN), start))
     for one in best { result.push(result_row(result_cells(f, one.odds, one.gain), statement(f.tasks[one.edit.task], one.edit))) }
     move result
 }
@@ -297,22 +352,30 @@ pub fn tested_line(s: Search) -> str {
 }
 
 /// What `improve` prints below the title: the best single changes, after a test of each.
-pub fn improve_report(t: Trace) -> str needs { std.tasks.Tasks } {
-    let f = t.flow
+/// They come on top of the changes in `made`. `path` is the file, as the user wrote it.
+pub fn improve_report(t: Trace, made: Vec<Edit>, path: str) -> str needs { std.tasks.Tasks } {
+    let opened = t.flow
+    let f = changed_flow(opened, made)
     let before = tries(f, t.version)
     let now = odds(f, before)
-    let s = Search.open(f, [])
-    s.advance(f, f, [], before, t.version, s.edits.len())
+    let s = Search.open(opened, made)
+    s.advance(opened, f, made, before, t.version, s.edits.len())
 
     let result = "${pass_sentence(now)} ${finish_sentence(f, now)}".trim().clone()
+    if !made.is_empty() { result.push("\nThis includes your changes: ${statements(opened, made)}.") }
     result.push("\n${tested_line(s)}\n")
     if t.version == 1 { result.push("This old trace has correlated failures, so these rates can mislead.\n") }
-    if !s.safer.is_empty() { result.push("\nMore tries pass:\n${result_table(f, now, s.safer)}") }
-    if !s.faster.is_empty() { result.push("\nPassing tries finish sooner:\n${result_table(f, now, s.faster)}") }
+    let start = if made.is_empty() { "now" } else { "with your changes" }
+    if !s.safer.is_empty() { result.push("\nMore tries pass:\n${result_table(f, now, start, s.safer)}") }
+    if !s.faster.is_empty() { result.push("\nPassing tries finish sooner:\n${result_table(f, now, start, s.faster)}") }
     if s.safer.is_empty() && s.faster.is_empty() { return move result }
     result.push("\n  pass: share of the $TRIES simulated tries that pass\n  saved: average time saved in the tries that pass now and after the change\n  sooner: share of those tries that finish sooner. If this is small, the average comes from a few slow tries\n  half, 95%: time within which that share of the passing tries finish\n")
     result.push("\n$TESTED_TIME% of its time is only a test value. Check how much time you can really save.\n")
     result.push("Dromograph does not know why a job needs another. Check that before you remove a need.\n")
     result.push("The rates are estimates. To look at one change: dromograph what-if FILE JOB CHANGE\n")
+    let first = if s.safer.is_empty() { s.faster[0].edit.clone() } else { s.safer[0].edit.clone() }
+    let next = made.filter { e => e.task != first.task }
+    next.push(merged(made, first))
+    result.push("\nTo add the first change and look for the next one:\n  dromograph improve ${shell_word(path)} ${edit_words(opened, next)}\n")
     move result
 }

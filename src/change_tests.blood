@@ -82,3 +82,16 @@ test "improve tests each change that can do something" {
         What if c does not need b?
         """
 }
+
+test "several jobs and their changes read back from the words that improve prints" {
+    let f = Flow { seed: 0, workers: 3, capacity: 3, budget: 99, cancel: 0, tasks: [
+        Job { history: [Recorded { wait: 2, run: 4, passed: true }, Recorded { wait: 0, run: 9, passed: false }], ..job("build", 1) },
+        job("it's $$HOME", 1),
+        Job { deps: ["build", "it's $$HOME"], ..job("ship", 1) }
+    ] }
+    let words: Vec<str> = ["BUI", "runner=at-once", "time=50%", "ship", "skip=home", "build", "time=80%", "failures=none"]
+    let edits = parse_edits(f, words) catch { Refusal { .. } => { assert false; return } }
+    // The second mention of a job adds to the first, and its time replaces the earlier one.
+    assert edits == [Edit { task: 0, time: 80, at_once: true, no_failures: true }, Edit { task: 2, skipped: ["it's $$HOME"] }]
+    assert edit_words(f, edits) == "build time=80% runner=at-once failures=none ship skip='it'\\''s $$HOME'"
+}

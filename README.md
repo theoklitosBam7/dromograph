@@ -92,7 +92,7 @@ To see which changes help most, let Dromograph test changes to every job, one at
 dromograph improve example
 ```
 
-In the window, press **Best changes** for the same lists. Click a change to see it in the chart, then press the button again to find the next one.
+The last line of the result is a command that adds the first change and looks for the next one. In the window, press **Best changes** for the same lists. Click a change to see it in the chart, then press the button again to find the next one.
 
 Before you change the real workflow, test the change with your own values. In the window, click the name of a job beside the chart, then use the controls below "Change a job". Or use `what-if`, which prints the pass rate and times before and after:
 
@@ -100,7 +100,7 @@ Before you change the real workflow, test the change with your own values. In th
 dromograph what-if example build runner=at-once
 ```
 
-You can also change the time of a job, remove its failures, or skip a job it needs. See [Change one job](docs/reference.md#change-one-job).
+You can also change the time of a job, remove its failures, or skip a job it needs. To change several jobs, write each one with its changes. See [Change one job](docs/reference.md#change-one-job).
 
 ## Main commands
 
@@ -111,7 +111,7 @@ You can also change the time of a job, remove its failures, or skip a job it nee
 | `dromograph tui FILE` | Opens it in the terminal |
 | `dromograph explain FILE` | Prints what to fix first, and what decided the finish time |
 | `dromograph improve FILE` | Tests changes to every job, and lists those that help most |
-| `dromograph what-if FILE JOB CHANGE` | Changes one job, and compares the results before and after |
+| `dromograph what-if FILE JOB CHANGE` | Changes one or more jobs, and compares the results before and after |
 | `dromograph tries FILE` | Compares pass rates and times for different numbers of workers |
 
 `dromograph help` prints all commands.

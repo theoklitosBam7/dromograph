@@ -24,8 +24,8 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 | `run FLOW [TRACE]` | Prints the events. With a second path, also saves a trace to that new file |
 | `explain RUN` | Prints [what to fix first](#what-to-fix-first), then the attempts that decided the finish time, and why each one started when it did |
 | `tries RUN` | Simulates 1,000 tries for each pool size, and prints pass rates and finish times |
-| `improve RUN` | Tests changes to every job, one at a time, and [lists those that help most](#find-the-best-change) |
-| `what-if RUN JOB CHANGE...` | [Changes one job](#change-one-job), and compares all 1,000 tries before and after |
+| `improve RUN [JOB CHANGE...]...` | Tests changes to every job, one at a time, and [lists those that help most](#find-the-best-change), on top of the changes you give |
+| `what-if RUN JOB CHANGE... [JOB CHANGE...]...` | [Changes one job](#change-one-job) or [several](#change-several-jobs), and compares all 1,000 tries before and after |
 | `tui RUN...` | Opens one or more runs in the terminal viewer |
 | `gui RUN...` | Opens one or more runs in the macOS window |
 | `replay TRACE` | Checks a trace and prints its events |
@@ -146,6 +146,16 @@ Test a change this way instead of editing `history`. Each try selects a recorded
 
 The result is an estimate from past runs. It assumes that a faster job is faster by the same share in every attempt, and it does not show the cost of a change. For example, a job that no longer needs the tests also uses runner time when the tests fail.
 
+### Change several jobs
+
+Write each job with its changes after it:
+
+```sh
+dromograph what-if example build runner=at-once windows failures=none
+```
+
+In the example, all 1,000 tries then pass. The results compare the workflow with all changes to the workflow without any. A word that is not a change starts the next job, so put quotes around a job name with spaces. If you name a job twice, its changes combine, and a new time replaces the earlier one.
+
 ## Find the best change
 
 `improve` tests every single change and lists up to five in each of two lists:
@@ -162,6 +172,14 @@ More tries pass:
    64.4%        -        -     6:13    10:15   Test on windows-latest never fails on a runner
 ```
 
+To look for the best second change, give the first one to `improve`, in the same form as for [`what-if`](#change-several-jobs):
+
+```sh
+dromograph improve example build runner=at-once
+```
+
+The first row then has the results with your changes, and each other row adds one change to them. The last line of the output is this command, ready to run, for the first change in the lists.
+
 The second list, `Passing tries finish sooner`, has the same columns. It leaves out changes that lower the pass rate.
 
 For each job, it tests `time=50%`, `runner=at-once` if the job has recorded waits, `failures=none` if it can fail on a runner, and `skip` for each need. These are the changes of [`what-if`](#change-one-job), and `pass`, `half` and `95%` are the same results. The other two columns compare each try with itself, and count only tries that pass before and after the change:
@@ -175,7 +193,7 @@ Read the lists as a place to start:
 
 - **Half the time is a test value.** Dromograph does not know which jobs you can make faster, or by how much. Use `what-if` with a time that you expect.
 - **A need can have a good reason.** The job can use files from the other job, or it must not start before the tests pass, such as a release. A job that only collects results must wait for the others.
-- **Changes do not add up.** Each one is tested alone. After you make a change, another job can take its place.
+- **The savings do not add up.** Each change is tested alone. After you make one, another job can take its place, so run `improve` again with that change.
 
 The command simulates 1,000 tries for each change. A workflow with 77 jobs and 229 changes takes about 1 second. Thousands of needs can take 20 seconds.
 
@@ -341,7 +359,7 @@ The tools accept the same workflows as the commands, with up to 128 tasks. These
 - An input line can have up to 1,048,576 bytes. That is enough for 128 tasks with 200 recorded attempts each, if the JSON has no extra spaces.
 - `simulate`, `explain` and `replay` accept up to 1,024 events.
 - `simulate` returns up to 48,000 bytes. A trace repeats the workflow with its recorded attempts, so an imported run is often too large. Use `explain` or `forecast` for it.
-- `improve` tests up to 2,000 changes, because the server answers one call at a time. Only a workflow with more than 1,600 needs has more. Use `what_if` for single changes, or the `improve` command, which has no such limit.
+- `improve` tests up to 2,000 changes, because the server answers one call at a time. Only a workflow with more than 1,600 needs has more. Use `what_if` for single changes, or the `improve` command, which has no such limit. The command also reads the file itself, so an agent that can run commands does not have to send a large workflow.
 
 The server supports clients that use the 2025-06-18 and 2025-11-25 handshakes, and stateless 2026-07-28 requests. To add it to a client, set the command to the absolute path of the program, such as `/Users/you/.local/bin/dromograph`, and the arguments to `["mcp"]`. You can also try it without a client:
 
