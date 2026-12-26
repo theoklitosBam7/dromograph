@@ -56,14 +56,15 @@ priv fn listed_with(parts: Vec<str>, last: str) -> str {
     "${std.text.join(parts.slice(0, n - 1), ", ")} $last ${parts[n - 1]}"
 }
 
-/// The job and its changes as a statement, such as "build takes 50% of its time".
-priv fn statement(j: Job, e: Edit) -> str {
+/// The job and its changes as a statement, such as "build takes 50% of its time". Names
+/// lose their middle if they are longer than `width`.
+pub fn statement(j: Job, e: Edit, width: u64 = ID_MAX) -> str {
     let parts: Vec<str> = []
     if e.time != 100 { parts.push("takes ${e.time}% of its time") }
     if e.at_once { parts.push("gets a runner at once") }
     if e.no_failures { parts.push(if j.history.is_empty() { "never fails" } else { "never fails on a runner" }) }
-    if !e.skipped.is_empty() { parts.push("does not need ${listed_with(e.skipped, "or")}") }
-    "${j.id} ${listed_with(parts, "and")}"
+    if !e.skipped.is_empty() { parts.push("does not need ${listed_with(e.skipped.map({ id => shorten(id, width) }), "or")}") }
+    "${shorten(j.id, width)} ${listed_with(parts, "and")}"
 }
 
 /// The changes as one question. `f` is the flow without them.
@@ -158,12 +159,12 @@ pub fn what_if_report(t: Trace, e: Edit) -> str needs { std.tasks.Tasks } {
     move result
 }
 
-// The run time that `improve` tests for every job, in percent.
+// The run time that the search tests for every job, in percent.
 priv const TESTED_TIME: u64 = 50
-// The most changes in each list of `improve`.
+// The most changes in each list.
 priv const LISTED: u64 = 5
 
-/// Every change that `improve` tests: one change to one job, in file order.
+/// Every change that the search tests: one change to one job, in file order.
 pub fn single_edits(f: Flow) -> Vec<Edit> {
     let all: Vec<Edit> = []
     for i in 0..f.tasks.len() {
@@ -199,7 +200,8 @@ pub fn gain(before: Vec<Try>, after: Vec<Try>) -> Gain {
     result
 }
 
-priv struct Tested { edit: Edit, odds: Odds, gain: Gain }
+/// One tested change, with the results of all tries after it.
+pub struct Tested { edit: Edit, odds: Odds, gain: Gain }
 
 // More of `first` comes first, then more of `second`. Equal changes keep the file order.
 priv fn by_most(first: Tested -> u64, second: Tested -> u64, a: Tested, b: Tested) -> Ordering {
@@ -207,21 +209,91 @@ priv fn by_most(first: Tested -> u64, second: Tested -> u64, a: Tested, b: Teste
     second(b).cmp(second(a))
 }
 
-priv fn result_row(f: Flow, o: Odds, g: Gain, name: str) -> str {
-    let saved = if g.saved == 0 { "-" } else { cell_time(f, g.saved) }
-    let half = if o.passed == 0 { "-" } else { cell_time(f, o.median) }
-    let most = if o.passed == 0 { "-" } else { cell_time(f, o.p95) }
-    "${pad("${pass_rate(o)}%", 8)}${pad(saved, 9)}${pad(percent(g.sooner, g.both), 9)}${pad(half, 9)}${pad(most, 9)}   $name\n"
+/// The results of one change, or of the flow as it is now, in the order of `result_heads`.
+pub fn result_cells(f: Flow, o: Odds, g: Gain) -> Vec<str> {
+    [
+        "${pass_rate(o)}%"
+        if g.saved == 0 { "-" } else { cell_time(f, g.saved) }
+        percent(g.sooner, g.both)
+        if o.passed == 0 { "-" } else { cell_time(f, o.median) }
+        if o.passed == 0 { "-" } else { cell_time(f, o.p95) }
+    ]
+}
+
+pub const NO_GAIN: Gain = Gain { saved: 0, sooner: 0, both: 0 }
+
+priv fn result_row(cells: Vec<str>, name: str) -> str {
+    let result = ""
+    for i in 0..cells.len() { result.push(pad(cells[i], if i == 0 { 8 } else { 9 })) }
+    "$result   $name\n"
 }
 
 priv fn result_table(f: Flow, now: Odds, best: Vec<Tested>) -> str {
-    let result = "${pad("pass", 8)}${pad("saved", 9)}${pad("sooner", 9)}${pad("half", 9)}${pad("95%", 9)}   change\n"
-    result.push(result_row(f, now, Gain { saved: 0, sooner: 0, both: 0 }, "now"))
-    for i in 0..std.num.min(best.len(), LISTED) {
-        let one = best[i]
-        result.push(result_row(f, one.odds, one.gain, statement(f.tasks[one.edit.task], one.edit)))
-    }
+    let result = result_row(result_heads(), "change")
+    result.push(result_row(result_cells(f, now, NO_GAIN), "now"))
+    for one in best { result.push(result_row(result_cells(f, one.odds, one.gain), statement(f.tasks[one.edit.task], one.edit))) }
     move result
+}
+
+pub fn result_heads() -> Vec<str> { ["pass", "saved", "sooner", "half", "95%"] }
+
+/// The change to a job among `made`, or an empty one.
+pub fn edit_in(made: Vec<Edit>, task: u64) -> Edit {
+    for e in made { if e.task == task { return e.clone() } }
+    Edit { task }
+}
+
+/// `add` on top of the changes that its job already has.
+pub fn merged(made: Vec<Edit>, add: Edit) -> Edit {
+    let e = edit_in(made, add.task)
+    if add.time != 100 { e.time = std.num.min(e.time, add.time) }
+    e.at_once = e.at_once || add.at_once
+    e.no_failures = e.no_failures || add.no_failures
+    for id in add.skipped { if !e.skipped.contains(id) { e.skipped.push(id.clone()) } }
+    move e
+}
+
+/// The search for the best single change. It has tested the first `tested` of `edits`,
+/// and `useless` of those are no improvement. `safer` makes more tries pass, and `faster`
+/// saves time without a lower pass rate. Both start with the best.
+pub struct Search { edits: Vec<Edit>, tested: u64 = 0, useless: u64 = 0, safer: Vec<Tested> = [], faster: Vec<Tested> = [] }
+
+/// `made` holds the changes to jobs so far. A change that they include is not tested.
+pub fn Search.open(opened: Flow, made: Vec<Edit>) -> Search {
+    Search { edits: single_edits(opened).filter { e => merged(made, e) != edit_in(made, e.task) } }
+}
+
+pub fn Search.done(s: Search) -> bool { s.tested == s.edits.len() }
+
+/// Test the next `count` changes. `now` is `opened` with the changes in `made`, and
+/// perhaps another pool, and `before` holds its tries.
+pub fn Search.advance(mut s: Search, opened: Flow, now: Flow, made: Vec<Edit>, before: Vec<Try>, version: u64, count: u64) needs { std.tasks.Tasks } {
+    let old = odds(now, before)
+    for _ in 0..std.num.min(count, s.edits.len() - s.tested) {
+        let e = s.edits[s.tested].clone()
+        let changed = now.clone()
+        changed.tasks[e.task] = changed_job(opened.tasks[e.task], merged(made, e))
+        let after = tries(changed, version)
+        let one = odds(changed, after)
+        let times = gain(before, after)
+        let more = one.passed > old.passed
+        let sooner = times.saved > 0 && one.passed >= old.passed
+        if more { s.safer.push(Tested { edit: e.clone(), odds: one, gain: times }) }
+        if sooner { s.faster.push(Tested { edit: e.clone(), odds: one, gain: times }) }
+        if !more && !sooner { s.useless += 1 }
+        s.tested += 1
+    }
+    if !s.done() { return }
+    s.safer.sort_by({ a, b => by_most({ x => x.odds.passed }, { x => x.gain.saved }, a, b) })
+    s.faster.sort_by({ a, b => by_most({ x => x.gain.saved }, { x => x.odds.passed }, a, b) })
+    s.safer.truncate(LISTED)
+    s.faster.truncate(LISTED)
+}
+
+/// How far the search is, or what it found out in total.
+pub fn tested_line(s: Search) -> str {
+    if !s.done() { return "Tested ${s.tested} of ${s.edits.len()} changes so far..." }
+    "Tested ${s.tested} changes, one at a time. ${s.useless} of them are no improvement."
 }
 
 /// What `improve` prints below the title: the best single changes, after a test of each.
@@ -229,31 +301,15 @@ pub fn improve_report(t: Trace) -> str needs { std.tasks.Tasks } {
     let f = t.flow
     let before = tries(f, t.version)
     let now = odds(f, before)
-    let edits = single_edits(f)
-    let safer: Vec<Tested> = []
-    let faster: Vec<Tested> = []
-    let useless: u64 = 0
-    for e in edits {
-        let changed = f.clone()
-        changed.tasks[e.task] = changed_job(f.tasks[e.task], e)
-        let after = tries(changed, t.version)
-        let one = odds(changed, after)
-        let times = gain(before, after)
-        let more = one.passed > now.passed
-        let sooner = times.saved > 0 && one.passed >= now.passed
-        if more { safer.push(Tested { edit: e.clone(), odds: one, gain: times }) }
-        if sooner { faster.push(Tested { edit: e.clone(), odds: one, gain: times }) }
-        if !more && !sooner { useless += 1 }
-    }
-    safer.sort_by({ a, b => by_most({ x => x.odds.passed }, { x => x.gain.saved }, a, b) })
-    faster.sort_by({ a, b => by_most({ x => x.gain.saved }, { x => x.odds.passed }, a, b) })
+    let s = Search.open(f, [])
+    s.advance(f, f, [], before, t.version, s.edits.len())
 
     let result = "${pass_sentence(now)} ${finish_sentence(f, now)}".trim().clone()
-    result.push("\nTested ${edits.len()} changes, one at a time. $useless of them are no improvement.\n")
+    result.push("\n${tested_line(s)}\n")
     if t.version == 1 { result.push("This old trace has correlated failures, so these rates can mislead.\n") }
-    if !safer.is_empty() { result.push("\nMore tries pass:\n${result_table(f, now, safer)}") }
-    if !faster.is_empty() { result.push("\nPassing tries finish sooner:\n${result_table(f, now, faster)}") }
-    if safer.is_empty() && faster.is_empty() { return move result }
+    if !s.safer.is_empty() { result.push("\nMore tries pass:\n${result_table(f, now, s.safer)}") }
+    if !s.faster.is_empty() { result.push("\nPassing tries finish sooner:\n${result_table(f, now, s.faster)}") }
+    if s.safer.is_empty() && s.faster.is_empty() { return move result }
     result.push("\n  pass: share of the $TRIES simulated tries that pass\n  saved: average time saved in the tries that pass now and after the change\n  sooner: share of those tries that finish sooner. If this is small, the average comes from a few slow tries\n  half, 95%: time within which that share of the passing tries finish\n")
     result.push("\n$TESTED_TIME% of its time is only a test value. Check how much time you can really save.\n")
     result.push("Dromograph does not know why a job needs another. Check that before you remove a need.\n")

@@ -15,7 +15,7 @@ The source is in `src/`, with the Blood tests beside it. The smoke tests are in 
 | `publish.blood` | Safe trace writes |
 | `insight.blood` | Attempts, waits and the chain that decided the finish time |
 | `tries.blood` | The sweep over tries and pool sizes, and what to fix first |
-| `change.blood` | Changes to one job, the comparison before and after, and the search for the best change |
+| `change.blood` | Changes to one job, the comparison before and after, and the search for the best changes |
 | `viewer.blood` | State, what-ifs, playback, wording and colors for both viewers |
 | `terminal.blood`, `desktop.blood` | Layout and input for each viewer |
 | `actions.blood` | The GitHub Actions import |
@@ -62,6 +62,7 @@ Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keep
 | Pool map | Every pool size of 16 workflows matches its own 1,000 tries, simulated without the reuse of results |
 | Headless viewer tests | What-ifs, playback, window buttons, keys and dragging, and the 80×24 terminal layout, also with waits for a runner and for an import with its repository name |
 | Headless job change tests | Changes to two jobs in one what-if, the pool sizes after a change, steps back to the opened job, a click on a name in the chart, and a right column that fits with every control and 30 needs |
+| Headless tests of the best changes | A click on a row opens a what-if with the results of that row, a second round with savings worked out by hand, a search that runs in parts and stops when the list closes, and the longest lists inside a 1240×800 window |
 | Headless tooltip tests | A tooltip below its button that moves nothing, text that follows the state, and none on a control that the tour blocks |
 | Headless tour tests | The Tour button, arrows and `Esc`, one highlighted and one dimmed control, a layout that does not move, and all five cards inside a 1240×800 window with a full chart |
 | Time formats | Clock times and durations for an import, ticks for other workflows, and refusal of a `source` with control characters |

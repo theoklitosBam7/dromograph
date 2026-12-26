@@ -392,3 +392,111 @@ test "an import names its repository and hides units and costs on an 80 by 24 sc
     heavy.tasks[0].units = 2
     assert screen(opened(move heavy), 80, 24).contains("units")
 }
+
+test "a click on a best change opens it as a what-if with the same results" {
+    let s = opened(waiting())
+    let before = std.json.encode(s.readings[0].trace)
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    let scene = ui.Scene.open<Nav>(1024, 1240.0, 800.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let main = ui.key("root").child("columns").child("main")
+    scene.input_with(mut s, .Activate(main.child("event").child("buttons").child("best").child("key")), draw_desktop, dispatch)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    // The list replaces the chart, so the playhead stays where it is.
+    assert scene.rect_of(main.child("chart")).is_none() && s.readings.len() == 1
+    let end = s.cursor
+    scene.input_with(mut s, .Key { key: .Home }, draw_desktop, dispatch)
+    assert s.cursor == end
+    let .Some(found) = s.search else { assert false; return }
+    // Only a runner for `mac` makes more tries pass.
+    assert found.done() && found.safer.len() == 1 && found.safer[0].odds.passed == 1000
+    let promised = std.json.encode(found.safer[0].odds)
+    assert hint(s, .Improve { sooner: false, at: 0 }) == "See what happens if mac gets a runner at once"
+    assert hint(s, .Improve { sooner: false, at: 1 }) == ""
+    let .Some(row) = scene.rect_of(main.child("best").child("more").index(0).child("line")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: row.x + 300.0, y: row.y + 5.0 }, draw_desktop, dispatch)
+    scene.input_with(mut s, .Up { x: row.x + 300.0, y: row.y + 5.0 }, draw_desktop, dispatch)
+    assert what_if(s) == "What if mac gets a runner at once?" && s.search.is_none() && chosen_job(s) == 2
+    let r = s.readings[1]
+    assert std.json.encode(odds(r.trace.flow, r.tries)) == promised
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    assert scene.rect_of(main.child("chart")).is_some()
+    assert std.json.encode(s.readings[0].trace) == before
+}
+
+test "best changes start from the what-if on screen and add to it" {
+    let s = opened(waiting())
+    go(mut s, .Job { task: 2 })
+    go(mut s, .Runner)
+    go(mut s, .Best)
+    let .Some(found) = s.search else { assert false; return }
+    // Four times and four needs, without the runner that `mac` already has.
+    assert found.edits.len() == 8 && found.safer.is_empty()
+    // 169 seconds lose 50 for `mac`, 60 for its need of `test`, or 30 for `test` itself.
+    assert found.faster[0].gain.saved == 60 && found.faster[1].gain.saved == 50 && found.faster[2].gain.saved == 30
+    go(mut s, .Improve { sooner: true, at: 1 })
+    assert what_if(s) == "What if mac takes 50% of its time and gets a runner at once?" && s.readings.len() == 2
+    // Any other change closes the list, because its results no longer fit.
+    go(mut s, .Best)
+    go(mut s, .FewerWorkers)
+    assert s.search.is_none()
+}
+
+// Enough jobs for several parts of the search. Each can fail and wait, and needs the one before.
+priv fn many_changes() -> Flow {
+    let tasks: Vec<Job> = []
+    for i in 0..20 {
+        let name = "a job with a long name for one of the platforms, number ${10 + i}"
+        let deps: Vec<str> = []
+        if i > 0 { deps.push(tasks[i - 1].id.clone()) }
+        tasks.push(Job { deps: move deps, history: [
+            Recorded { wait: 5 + i, run: 60, passed: true }, Recorded { wait: 9, run: 90 + i, passed: true }, Recorded { wait: 1, run: 60, passed: true },
+            Recorded { wait: 2, run: 70, passed: true }, Recorded { wait: 4, run: 80, passed: true }, Recorded { wait: 3, run: 50, passed: false }
+        ], ..job(name, 60) })
+    }
+    sourced(move tasks)
+}
+
+test "a long search runs in parts, and a closed list stops it" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = opened(many_changes())
+        let first = ui.Cmds.new<Nav>()
+        update_desktop(mut s, .Best, mut first)
+        assert searching(s) && first.len() == 1 && hint(s, .Improve { sooner: true, at: 0 }) == ""
+        let stale = s.beat
+        go(mut s, .Best)
+        assert s.search.is_none()
+        go(mut s, .Best)
+        let old = ui.Cmds.new<Nav>()
+        update_desktop(mut s, .Test { of: stale }, mut old)
+        let .Some(part) = s.search else { assert false; return }
+        assert old.is_empty() && part.tested == 32
+        while searching(s) { go(mut s, .Test { of: s.beat }) }
+        let f = s.readings[0].trace.flow
+        let whole = Search.open(f, [])
+        whole.advance(f, f, [], s.readings[0].tries, VERSION, 1000)
+        let .Some(found) = s.search else { assert false; return }
+        // 20 times, runners and failures, and 19 needs.
+        assert found.tested == 79 && found.useless == whole.useless && found.safer.len() == 5 && found.faster.len() == 5
+        for i in 0..5 { assert found.safer[i].edit == whole.safer[i].edit && found.faster[i].edit == whole.faster[i].edit }
+    }
+}
+
+test "the longest list of best changes fits in the window" {
+    let s = opened(many_changes())
+    provide { std.tasks.Tasks.Deterministic } { ensure_atlas(mut s) }
+    // A what-if has the most lines above the list.
+    go(mut s, .LessTime)
+    go(mut s, .Best)
+    while searching(s) { go(mut s, .Test { of: s.beat }) }
+    let .Some(found) = s.search else { assert false; return }
+    assert found.safer.len() == 5 && found.faster.len() == 5
+    let scene = ui.Scene.open<Nav>(4096, 1240.0, 800.0)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_desktop)
+    let .Some(list) = scene.rect_of(ui.key("root").child("columns").child("main").child("best").child("need")) else { assert false; return }
+    assert list.y + list.h <= 800.0
+}

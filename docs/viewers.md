@@ -7,6 +7,7 @@ These rules add to [`AGENTS.md`](../AGENTS.md), which has the rules for words on
 - **Files:** put state, wording and colors in `viewer.blood`, and only layout in `terminal.blood` and `desktop.blood`. Give each terminal color a matching shape or word, because `NO_COLOR` removes the color.
 - **Tour:** its text is `tour_text` in `viewer.blood`. When you add, move or rename a control in the window, update the step that explains it, and add each new `Nav` to `responds` if a step needs it. `draw_tour` hangs the card from the section it explains, so keep the card free of fixed coordinates.
 - **Tooltips:** draw a new window button with `press`, or with `note_hover` and `tip` in a row, and give its `Nav` a text in `hint` in `viewer.blood`. Texts in the right column must fit in `RAIL`, 316 points. The column is full at 800 points with a large pool map, so after you add a part to it, update the heights in `need_rows`.
+- **Best changes:** the list takes the place of the chart and of everything about one try. `test_more` tests 32 changes for each message, so that the window stays responsive. `try_flow` closes the list, because its results belong to the run that was on screen.
 - **Desktop chart:** draw with `paint_rect` and `paint_text`. `v.canvas` drops everything past 256 strokes, and a 128-task run needs more.
 
 ## Rendering

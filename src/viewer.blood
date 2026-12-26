@@ -7,7 +7,8 @@ pub struct Reading { file: str, trace: Trace, study: Study, tries: Vec<Try>, foc
 
 /// `readings` holds the opened runs and at most one what-if, which is always last.
 /// Opened runs never change. `tour` is the step of the tour on screen, or 0 without one.
-/// `job` is the job the user chose to change.
+/// `job` is the job the user chose to change. `search` is the list of best changes, which
+/// the window shows in place of the chart. It starts from the run on screen.
 pub struct Viewer {
     readings: Vec<Reading>
     selected: u64 = 0
@@ -21,6 +22,7 @@ pub struct Viewer {
     beat: u64 = 0
     due_ns: u64 = 0
     tour: u64 = 0
+    search: Option<Search> = .None
 }
 
 @derive(Copy)
@@ -29,6 +31,7 @@ pub enum Nav {
     MoreWorkers, FewerWorkers, MoreUnits, FewerUnits,
     NextSeed, PreviousSeed, NextFailure, Seed { seed: u64 }, Pool { workers: u64, capacity: u64 },
     Job { task: u64 }, LessTime, MoreTime, Runner, Failures, Need { of: u64 },
+    Best, Test { of: u64 }, Improve { sooner: bool, at: u64 },
     Reset, Tries, Tour, TourNext, TourBack, TourEnd
 }
 
@@ -71,6 +74,8 @@ priv fn try_flow(mut s: Viewer, move f: Flow, move edits: Vec<Edit>) needs { std
     let base = base_run(s)
     let at_end = s.cursor == last_event(s)
     let tick = s.readings[s.selected].trace.events[s.cursor].tick
+    // The list of best changes started from the run that this replaces.
+    s.search = .None
     drop_what_if(mut s)
     // A small change can round to the same flow, but its control must still show it.
     if edits.is_empty() && std.json.encode(f) == std.json.encode(s.readings[base].trace.flow) {
@@ -90,10 +95,7 @@ priv fn try_flow(mut s: Viewer, move f: Flow, move edits: Vec<Edit>) needs { std
 pub fn chosen_job(s: Viewer) -> u64 { s.job ?? fix_target(s.readings[base_run(s)].focus) }
 
 /// The change to a job so far.
-pub fn edit_of(s: Viewer, task: u64) -> Edit {
-    for e in s.readings[s.selected].edits { if e.task == task { return e.clone() } }
-    Edit { task }
-}
+pub fn edit_of(s: Viewer, task: u64) -> Edit { edit_in(s.readings[s.selected].edits, task) }
 
 // Always start from the opened job, so that repeated steps do not add up their rounding.
 priv fn edit_job(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
@@ -111,11 +113,37 @@ priv fn edit_job(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
         }
         _ => return
     }
-    let edits = s.readings[s.selected].edits.filter { one => one.task != task }
+    apply_edit(mut s, move e)
+}
+
+// Show the run on screen with this change in place of the job's last one.
+priv fn apply_edit(mut s: Viewer, move e: Edit) needs { std.tasks.Tasks } {
+    let edits = s.readings[s.selected].edits.filter { one => one.task != e.task }
     let f = s.readings[s.selected].trace.flow.clone()
-    f.tasks[task] = changed_job(j, e)
+    f.tasks[e.task] = changed_job(s.readings[base_run(s)].trace.flow.tasks[e.task], e)
     if !is_empty_edit(e) { edits.push(move e) }
     try_flow(mut s, move f, move edits)
+}
+
+// A part of the search that is short enough to keep the window responsive.
+priv const TESTS: u64 = 32
+
+priv fn test_more(mut s: Viewer) needs { std.tasks.Tasks } {
+    let .Some(found) = std.mem.replace(mut s.search, .None) else { return }
+    let r = s.readings[s.selected]
+    found.advance(s.readings[base_run(s)].trace.flow, r.trace.flow, r.edits, r.tries, r.trace.version, TESTS)
+    s.search = .Some(move found)
+}
+
+/// Whether the list of best changes still needs time to finish.
+pub fn searching(s: Viewer) -> bool { if s.search is .Some(found) { !found.done() } else { false } }
+
+/// The change in a row of the list, or none if there is no such row.
+pub fn listed_edit(s: Viewer, sooner: bool, at: u64) -> Option<Edit> {
+    let .Some(found) = s.search else { return .None }
+    let rows = if sooner { found.faster.len() } else { found.safer.len() }
+    if !found.done() || at >= rows { return .None }
+    .Some(if sooner { found.faster[at].edit.clone() } else { found.safer[at].edit.clone() })
 }
 
 /// Sweep pool sizes once for each opened run and set of changed jobs. Workers, units
@@ -161,6 +189,8 @@ priv fn responds(s: Viewer, msg: Nav) -> bool {
         .Seed { .. } | .NextFailure => s.tour == 0 || s.tour == 4
         .MoreWorkers | .FewerWorkers | .MoreUnits | .FewerUnits | .NextSeed | .PreviousSeed | .Pool { .. }
             | .LessTime | .MoreTime | .Runner | .Failures | .Need { .. } => s.tour == 0 || s.tour == 5
+        // The list of best changes hides the chart, so nothing moves on it.
+        .Play | .Back | .Next | .First | .Last | .Seek { .. } => s.tour == 0 && s.search.is_none()
         _ => s.tour == 0
     }
 }
@@ -180,6 +210,7 @@ pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
             let before = base_run(s)
             s.selected = (s.selected + 1) % s.readings.len()
             if base_run(s) != before { s.job = .None }
+            s.search = .None
             s.cursor = last_event(s)
         }
         .Play => {
@@ -200,13 +231,25 @@ pub fn navigate(mut s: Viewer, msg: Nav) needs { std.tasks.Tasks } {
             if s.show_tries { ensure_atlas(mut s) }
             return
         }
-        .Tour => s.tour = 1
+        .Tour => { s.tour = 1; s.search = .None }
         .TourNext => s.tour = if s.tour == TOUR_STEPS { 0 } else { s.tour + 1 }
         .TourBack => { if s.tour > 1 { s.tour -= 1 } }
         .TourEnd => s.tour = 0
         .Reset => try_flow(mut s, s.readings[base_run(s)].trace.flow.clone(), [])
         .Job { task } => { s.job = .Some(task); return }
         .LessTime | .MoreTime | .Runner | .Failures | .Need { .. } => edit_job(mut s, msg)
+        .Best => {
+            // A new beat stops the search of a list that was closed.
+            s.beat += 1
+            s.search = if s.search.is_some() { .None } else { .Some(Search.open(s.readings[base_run(s)].trace.flow, edits)) }
+            test_more(mut s)
+        }
+        .Test { of } => { if of == s.beat { test_more(mut s) }; return }
+        .Improve { sooner, at } => {
+            let .Some(e) = listed_edit(s, sooner, at) else { return }
+            s.job = .Some(e.task)
+            apply_edit(mut s, merged(edits, e))
+        }
         .MoreWorkers => { if f.workers < f.tasks.len() { f.workers += 1; try_flow(mut s, move f, move edits) } }
         .FewerWorkers => { if f.workers > 1 { f.workers -= 1; try_flow(mut s, move f, move edits) } }
         .MoreUnits | .FewerUnits => {
@@ -478,6 +521,11 @@ pub fn hint(s: Viewer, msg: Nav) -> str {
         .Last => "Go to the last event (End)"
         .Reset => "Go back to the file as you opened it"
         .Switch => "Show the next file, or your what-if"
+        .Best => if s.search.is_some() { "Go back to the chart (Esc)" } else { "Test changes to every job, and list those that help most" }
+        .Improve { sooner, at } => {
+            let .Some(e) = listed_edit(s, sooner, at) else { return "" }
+            shorten("See what happens if ${statement(f.tasks[e.task], e)}", 120)
+        }
         .Tour => "Explain this window in five steps (?)"
         .TourBack => "Go back one step (left arrow)"
         .TourNext => if s.tour == TOUR_STEPS { "Close the tour (right arrow)" } else { "Go to the next step (right arrow)" }
@@ -565,6 +613,7 @@ pub fn tour_text(s: Viewer) -> Vec<str> {
                 "What if you change it?",
                 "Press + or − to change the workers${if only_time(f) { "" } else { " or units" }}, or click a pool size.",
                 "You can also change one job: its time, its runner or what it needs.",
+                "After the tour, press Best changes to see what helps most.",
                 "The file you opened stays the same."
             ]
             if r.base.is_some() { lines.push(changes(s)) }

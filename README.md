@@ -92,6 +92,8 @@ To see which changes help most, let Dromograph test changes to every job, one at
 dromograph improve example
 ```
 
+In the window, press **Best changes** for the same lists. Click a change to see it in the chart, then press the button again to find the next one.
+
 Before you change the real workflow, test the change with your own values. In the window, click the name of a job beside the chart, then use the controls below "Change a job". Or use `what-if`, which prints the pass rate and times before and after:
 
 ```sh

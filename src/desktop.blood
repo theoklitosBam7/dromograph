@@ -434,6 +434,66 @@ priv fn draw_rail(s: Viewer, mut v: ui.View<Nav>, looks: Looks) {
     }
 }
 
+priv const CELL: f32 = 60.0
+priv const ROW: f32 = 22.0
+
+// The results of one change in columns, and what it changes.
+priv fn note_results(mut v: ui.View<Nav>, cells: Vec<str>, name: str, width: f32, numbers: ui.Color, ink: ui.Color) {
+    let y = (ROW - 16.0) / 2.0
+    for i in 0..cells.len() { note(mut v, cells[i], CELL * i.to_f32(), y, CELL - 8.0, numbers, .Right) }
+    let left = CELL * cells.len().to_f32() + 12.0
+    note(mut v, name, left, y, width - left, ink)
+}
+
+priv fn draw_changes(s: Viewer, mut v: ui.View<Nav>, looks: Looks, width: f32, name: str, best: Vec<Tested>, sooner: bool) {
+    if best.is_empty() { return }
+    let f = s.readings[s.selected].trace.flow
+    let look = v.style(ui.Style { hover_bg: .Some(color(BONE, 0.10)), radius: 4.0 })
+    v.col(if sooner { "sooner" } else { "more" }, ui.Box { gap: 2.0 }) { mut v =>
+        v.text("name", name, looks.title)
+        for i in 0..best.len() {
+            let one = best[i]
+            v.col_ix(i, ui.Box {}) { mut v =>
+                let under: Option<Pointed> = .None
+                v.stack("line", ui.Box { w: .Fixed(width), h: .Fixed(ROW) }) { mut v =>
+                    mark(mut v, 0.0, 0.0, width, ROW, color(SMOKE), 4.0)
+                    // Two names share the line if the change is about a need.
+                    let text = statement(f.tasks[one.edit.task], one.edit, if one.edit.skipped.is_empty() { 48 } else { 30 })
+                    note_results(mut v, result_cells(f, one.odds, one.gain), text, width, color(BONE), color(BONE))
+                    v.rect("key", ui.Box { w: .Fixed(width), h: .Fixed(ROW), style: look })
+                    v.on_click(.Improve { sooner, at: i })
+                    note_hover(mut v, mut under, .Improve { sooner, at: i }, width)
+                    v.describe(0, "$text, ${pass_rate(one.odds)}% pass")
+                }
+                tip(s, mut v, under, width)
+            }
+        }
+    }
+}
+
+// The list of best changes, in place of the chart and everything about one try.
+priv fn draw_best(s: Viewer, mut v: ui.View<Nav>, looks: Looks, width: f32, found: Search) {
+    let r = s.readings[s.selected]
+    let f = r.trace.flow
+    v.spacer("above", .Fill, .Fixed(4.0))
+    v.col("best", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            v.text("title", if r.base.is_some() { "What helps most after your changes?" } else { "What helps most?" }, looks.title)
+            press(s, mut v, "close", "Back to the chart", looks.key, .Best)
+        }
+        v.text("tested", tested_line(found), looks.quiet)
+        if !found.done() { return }
+        if found.safer.is_empty() && found.faster.is_empty() { v.text("none", "No single change helps.", looks.body); return }
+        v.stack("columns", ui.Box { w: .Fixed(width), h: .Fixed(ROW) }) { mut v => note_results(mut v, result_heads(), "Click a change to see it in the chart", width, color(ASH), color(ASH)) }
+        v.stack("now", ui.Box { w: .Fixed(width), h: .Fixed(ROW) }) { mut v => note_results(mut v, result_cells(f, odds(f, r.tries), NO_GAIN), if r.base.is_some() { "with your changes" } else { "now" }, width, color(BONE), color(ASH)) }
+        draw_changes(s, mut v, looks, width, "More tries pass", found.safer, false)
+        draw_changes(s, mut v, looks, width, "Passing tries finish sooner", found.faster, true)
+        v.text("legend", "saved: average time saved   sooner: share of tries that finish sooner   half, 95%: finish within", looks.quiet)
+        v.text("time", "$TESTED_TIME% of its time is only a test value. Check how much time you can really save.", looks.quiet)
+        v.text("need", "Dromograph does not know why a job needs another. Check that before you remove a need.", looks.quiet)
+    }
+}
+
 // One column for each result, to keep the chart as high as possible.
 priv fn draw_comparison(mut v: ui.View<Nav>, looks: Looks, rows: Vec<Compared>) {
     v.row("comparison", ui.Box { gap: 20.0 }) { mut v =>
@@ -483,7 +543,7 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
     v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
         v.key(.Left, ui.Mods {}, if s.tour > 0 { .TourBack } else { .Back })
         v.key(.Right, ui.Mods {}, if s.tour > 0 { .TourNext } else { .Next })
-        v.key(.Escape, ui.Mods {}, .TourEnd)
+        v.key(.Escape, ui.Mods {}, if s.search.is_some() { .Best } else { .TourEnd })
         // Most keyboards need shift for a question mark.
         v.key(.Char { ch: '?' }, ui.Mods { shift: true }, .Tour)
         v.key(.Char { ch: '?' }, ui.Mods {}, .Tour)
@@ -507,6 +567,7 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
                     }
                     if s.tour == 1 { draw_tour(s, mut v, looks, false) }
                 }
+                if s.search is .Some(found) { draw_best(s, mut v, looks, width, found); return }
                 let one_try = lit(s, mut v, 2)
                 v.col("try", ui.Box {}) { mut v =>
                     v.col("lines", ui.Box { gap: 6.0, style: one_try }) { mut v =>
@@ -532,6 +593,7 @@ pub fn draw_desktop(s: Viewer, mut v: ui.View<Nav>) {
                         press(s, mut v, "last", "End", looks.key, .Last)
                         if r.base.is_some() { press(s, mut v, "reset", "Undo changes", looks.key, .Reset) }
                         if s.readings.len() > 1 { press(s, mut v, "switch", "Next file", looks.key, .Switch) }
+                        press(s, mut v, "best", "Best changes", looks.key, .Best)
                         press(s, mut v, "tour", "Tour", looks.key, .Tour)
                     }
                     v.text("event", event_line(s), looks.title)
@@ -551,6 +613,10 @@ pub fn update_desktop(mut s: Viewer, move msg: Nav, mut cmds: ui.Cmds<Nav>) need
     navigate(mut s, msg)
     if s.playing && (msg is .Play || msg is .Beat { .. }) {
         cmds.after(std.time.nanos(beat_ns(s)), .Beat { of: s.beat })
+    }
+    let stale = if msg is .Test { of } { of != s.beat } else { false }
+    if (msg is .Best || msg is .Test { .. }) && !stale && searching(s) {
+        cmds.after(std.time.nanos(1000000), .Test { of: s.beat })
     }
     // The pool map is always on screen here.
     ensure_atlas(mut s)

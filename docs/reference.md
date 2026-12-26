@@ -73,6 +73,7 @@ Changing the workers, units, try or [one job](#change-one-job) simulates the wor
 | Change the time, runner, failures or needs of that job | Use `what-if` | The controls below "Change a job" |
 | Next failing try | `n` | Show the next failing try |
 | All tries and pool sizes | `f`, then click a try or a size | Always shown; click a try or a size |
+| List the changes that help most | Use `improve` | Best changes, then click a change. Back to the chart or `Esc` closes the list |
 | Undo the what-if | `0` | Undo changes |
 | Next file, including the what-if | `r` | Next file |
 | Start or end the tour | | Tour or `?`, then End tour or `Esc` |
@@ -167,6 +168,8 @@ For each job, it tests `time=50%`, `runner=at-once` if the job has recorded wait
 
 - `saved` is the average time saved, and orders the second list. A change that saves less than half a second or half a tick on average does not count as sooner.
 - `sooner` is the share of those tries that finish sooner. A large `saved` with a small `sooner` comes from a few slow tries. In the runs of one real project, a single wait of 65 minutes put a job at the top of the list, but only 5% of tries finished sooner.
+
+In the window, **Best changes** shows the same two lists in place of the chart, with the same results. A click on a change opens it as a what-if. If a what-if is already open, the list starts from it: the first row has the results with your changes, and a click adds to them. In this way you can look for the best second change after the first. Any other change closes the list, because its results no longer fit. A long search runs in parts, so you can close it before it ends.
 
 Read the lists as a place to start:
 
