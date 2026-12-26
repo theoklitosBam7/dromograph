@@ -32,6 +32,7 @@ The [README](../README.md) shows how to install Dromograph and read a result. Th
 | `diagram RUN` | Writes a sequence diagram to stdout as SVG |
 | `github` | Lists the workflows of the repository you are in |
 | `github NAME [FILE]` | Reads the recent runs of that workflow, or of the workflow of a run if `NAME` is a run ID, and opens them in the window. With `FILE`, saves a flow file there instead. See [GitHub Actions import](#github-actions-import) |
+| `github NAME since=DAY` | [Compares the runs](#compare-two-periods) before a day with the runs since. `actions` takes `since=DAY` as its last argument |
 | `actions WORKFLOW JOBS [HISTORY...]` | Prints a flow file made from a finished [GitHub Actions run](#github-actions-import). Job lists of more runs add recorded waits and failures |
 | `mcp` | Serves the [MCP tools](#mcp-tools) on stdin and stdout |
 | `pi FILE`, `codex FILE` | Lists [event categories](#session-inspection) from a session file |
@@ -209,7 +210,7 @@ The flow file holds the names of the repository, workflow, branch and jobs, so c
 
 - It runs `gh`, which owns your sign-in. Dromograph never asks for your token and does not store it.
 - It only reads: the list of workflows, the list of runs, one run, its workflow file and the job lists. It changes nothing on GitHub and uploads nothing.
-- It starts `gh` directly and not through a shell, so a workflow or file name cannot run a command. Each request stops after 60 seconds or 8 MB.
+- It starts `gh` directly and not through a shell, so a workflow or file name cannot run a command. Each request stops after 60 seconds or 8 MB. If GitHub has a server error, Dromograph asks for a job list up to three times.
 - It runs the first `gh` in your `PATH`, as your shell does.
 - The other commands and the [MCP server](#mcp-tools) use no network and start no program.
 
@@ -243,16 +244,38 @@ The built-in example has run 1001, then run 1002 with its rerun.
 
 A job with `continue-on-error` can fail without failing the run, so its temporary failures and defects count as passes, with their real duration. A warning names it. The setting can be an expression of the form `${{ matrix.os == 'windows-latest' }}`. It is checked for each variant, if the YAML file lists the values of `os` and the job name shows one of them. Any other expression counts as true for every variant. A dropped attempt still counts as a failure.
 
-The import prints these counts for each job to stderr, with the middle and longest wait of the passes. It warns about jobs that never passed and jobs with fewer than 30 attempts to repeat, and uses at most the newest 200. The job list does not say why GitHub cancelled a job, so a drop is recognized by its missing runner and its time, 895 to 910 seconds.
+The import prints these counts for each job to stderr, with the middle and longest wait of the passes. It warns about jobs that never passed and jobs with fewer than 30 attempts to repeat, and uses at most the newest 200, or the newest 200 of each period in a [comparison](#compare-two-periods). The job list does not say why GitHub cancelled a job, so a drop is recognized by its missing runner and its time, 895 to 910 seconds.
 
 Keep these limits in mind:
 
-- **The period matters.** Runner shortages come and go, and old runs do not predict the next one. Import a recent period on its own to compare.
+- **The period matters.** Runner shortages come and go, and old runs do not predict the next one. [Compare two periods](#compare-two-periods) to see a change.
 - **Attempts are independent here.** In a real shortage, a rerun is likely to wait too, so real results can be worse.
 - **Retries start at 0.** A simulated retry starts at once, but on GitHub someone must restart the job after the run ends.
 - **Rates can be too low.** Failures that nobody reran, and waits that someone cancelled, are left out.
 
 A job holds its worker while it waits for a runner. To test a faster job or another runner, [change the job](#change-one-job) and leave its `history` as it is.
+
+### Compare two periods
+
+`since=DAY` compares the runs that started before a day with those that started on that day or later. It prints a report, and does not open the window or save a flow file:
+
+```sh
+dromograph github "CI" since=2026-12-22
+dromograph actions ci.yml jobs.json runs/*.json since=2026-12-22
+```
+
+The report starts with the pass rate of each period and the number of recorded runs behind it. Then it gives the finish times, the days on which the first and last runs started, what to fix first in each period, and the recorded attempts that failed.
+
+`github` reads up to 200 of the newest completed runs from before the day, and up to 200 since. If a workflow runs often, the second period can therefore start later than the day you gave. The row `runs started` shows the days. The largest download is about 400 requests and can take a few minutes. GitHub normally permits 5,000 requests in an hour.
+
+- **Both periods simulate the same run.** Its jobs and needs stay the same, and only the recorded attempts differ. The comparison does not show the effect of a job that you added, removed or renamed.
+- **A run belongs to the day on which it started**, in UTC. A rerun on a later day stays with its run.
+- **A run counts if at least one of its attempts can be used.** A job can have fewer attempts than its period has runs, so look at the counts for each job too.
+- **Each job uses at most its newest 200 attempts from each period.** Reruns count too, and a warning names the jobs that had more.
+- **A job with attempts in one period only** uses all of them in both. Without attempts it would always pass, and its period would look better than it was. The report names these jobs.
+- **Few runs give uncertain rates.** Below 30 runs in a period, the report says that a difference can be chance. More runs do not prove the cause of a difference either.
+
+A flow file does not keep the days of its attempts, so you cannot compare the periods of a saved file.
 
 ### Import by hand
 

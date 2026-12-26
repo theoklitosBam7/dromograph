@@ -1,0 +1,98 @@
+namespace dromograph
+
+// Compares the recorded attempts before a day with those since. A flow file has no
+// dates, so this works on an import and not on a saved file.
+
+/// The workflow with the attempts of one period. `runs` counts the runs that they come
+/// from, and `first` and `last` are the days on which the oldest and newest started.
+pub struct Period { flow: Flow, runs: u64, first: str, last: str }
+
+/// The day in an argument such as `since=2026-12-22`, or none for any other argument.
+pub fn since_day(word: str) -> Option<str> fails { Refusal } {
+    let .Some(day) = after(word, "since=") else { return .None }
+    let _ = std.time.parse_rfc3339("${day}T00:00:00Z") catch {
+        std.Malformed { .. } => fail Refusal { message: "\"${clean(day)}\" is not a day. Write it as since=2026-12-22." }
+    }
+    .Some(day)
+}
+
+priv fn in_period(one: Used, day: str, since: bool) -> bool { (one.day >= day) == since }
+
+/// The jobs that have attempts in one period only. Both periods use all their attempts,
+/// because a job without attempts would always pass and make its period look better.
+pub fn shared_jobs(found: Import, day: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..found.used.len() {
+        let own = found.used[i]
+        if own.is_empty() { continue }
+        if own.any({ one => one.day < day }) && own.any({ one => one.day >= day }) { continue }
+        names.push(found.flow.tasks[i].id.clone())
+    }
+    move names
+}
+
+/// The attempts since `day`, or those before it.
+pub fn period(found: Import, day: str, since: bool) -> Period {
+    let flow = found.flow.clone()
+    let shared = shared_jobs(found, day)
+    let runs: Set<u64> = Set.new()
+    let first = ""
+    let last = ""
+    for i in 0..found.used.len() {
+        let own = found.used[i].filter { one => in_period(one, day, since) }
+        for one in own {
+            let _ = runs.insert(one.run)
+            if first.is_empty() || one.day < first { first = one.day.clone() }
+            if one.day > last { last = one.day.clone() }
+        }
+        if !shared.contains(flow.tasks[i].id) { flow.tasks[i].history = own.map({ one => one.past }) }
+    }
+    Period { flow: move flow, runs: runs.len(), first, last }
+}
+
+priv fn counted(runs: u64) -> str { if runs == 1 { "1 run" } else { "$runs runs" } }
+
+priv fn failed_of(j: Job) -> str {
+    let failed: u64 = 0
+    for past in j.history { if !past.passed { failed += 1 } }
+    "$failed of ${j.history.len()}"
+}
+
+/// What `since=` prints below the title.
+pub fn period_report(found: Import, day: str) -> str needs { std.tasks.Tasks } fails { Refusal } {
+    let old = period(found, day, false)
+    let new = period(found, day, true)
+    if old.runs == 0 && new.runs == 0 { fail Refusal { message: "There are no recorded runs to compare. Give the job lists of more runs." } }
+    if old.runs == 0 { fail Refusal { message: "No recorded run started before $day. The runs are from ${new.first} to ${new.last}." } }
+    if new.runs == 0 { fail Refusal { message: "No recorded run started since $day. The runs are from ${old.first} to ${old.last}." } }
+
+    let (tries_old, focus_old) = survey(old.flow, VERSION)
+    let (tries_new, focus_new) = survey(new.flow, VERSION)
+    let rows = compare(found.flow, odds(old.flow, tries_old), odds(new.flow, tries_new))
+    rows[0].before.push(" from ${counted(old.runs)}")
+    rows[0].after.push(" from ${counted(new.runs)}")
+    rows.push(Compared { name: "runs started", before: "${old.first} to ${old.last}", after: "${new.first} to ${new.last}" })
+    let result = compared_table(rows, "before $day", "since $day")
+    if std.num.min(old.runs, new.runs) < FEW { result.push("\nA period has fewer than $FEW runs, so a difference can be chance.\n") }
+
+    result.push("\nBefore $day:\n")
+    for line in fix_lines(old.flow, focus_old) { result.push("  $line\n") }
+    result.push("\nSince $day:\n")
+    for line in fix_lines(new.flow, focus_new) { result.push("  $line\n") }
+
+    let table = ""
+    for i in 0..old.flow.tasks.len() {
+        let was = old.flow.tasks[i]
+        let now = new.flow.tasks[i]
+        if !has_lost(was) && !has_lost(now) { continue }
+        table.push("${pad(failed_of(was), 12)}${pad(failed_of(now), 12)}   ${was.id}\n")
+    }
+    if !table.is_empty() { result.push("\nRecorded attempts that failed:\n${pad("before", 12)}${pad("since", 12)}   job\n$table") }
+
+    let shared = shared_jobs(found, day)
+    if !shared.is_empty() { result.push("\nThese jobs have attempts to repeat in one period only, so both periods use all of them: ${listed(shared)}\n") }
+    result.push("\nBoth columns simulate the jobs and needs of the same run. The rates are estimates.\nDays are in UTC.\n")
+    move result
+}
+
+priv fn has_lost(j: Job) -> bool { j.history.any({ past => !past.passed }) }

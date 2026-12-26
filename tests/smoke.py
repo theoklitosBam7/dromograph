@@ -3,6 +3,7 @@ import fcntl
 import os
 import json
 import pty
+import re
 import select
 import struct
 import subprocess as sp
@@ -101,10 +102,12 @@ files = Path({str(Path("examples").absolute())!r})
 runs = [{{"databaseId": 1003, "attempt": 2}}, {{"databaseId": 1001, "attempt": 1}}, {{"databaseId": 1002, "attempt": 2}}]
 if a[0] == "workflow":
     print(json.dumps([{{"name": "CI", "path": ".github/workflows/my ci.yml"}}, {{"name": "Bot", "path": "dynamic/bot"}}]))
+elif "--created" in a: print(json.dumps(runs[1:2] if a[-1] == "<2026-01-06" else runs[2:] if a[-1] == ">=2026-01-06" else []))
 elif a[0] == "run": print(json.dumps(runs[:1] if "Rerun" in a else runs[1:] if "completed" in a else runs))
 elif "runs/404" in a[3]: sys.exit("gh: Not Found (HTTP 404)")
 elif a[3].endswith("runs/1001"): print(json.dumps({{"path": ".github/workflows/my ci.yml", "head_sha": "abc123", "workflow_id": 55}}))
 elif "/contents/" in a[3]: print((files / "actions.yml").read_text())
+elif "runs/1002/" in a[3] and os.environ.get("BUSY") and Path({str(asked)!r}).read_text().count("runs/1002/") <= int(os.environ["BUSY"]): sys.exit("gh: Server Error (HTTP 502)")
 elif "runs/1002/" in a[3]: print((files / "actions-history.json").read_text())
 elif "runs/1001/" in a[3]: print((files / "actions-jobs.json").read_text())
 else: sys.exit("unknown request")
@@ -132,6 +135,20 @@ else: sys.exit("unknown request")
     chosen = Path(root, "chosen.json")
     assert github("1001", chosen).returncode == 0 and chosen.read_bytes() == example.stdout
     assert sorted(map(json.loads, asked.read_text().splitlines())) == sorted(one for one in requests if "success" not in one)
+    asked.unlink()
+    # With a day, it asks for the runs on each side of it, and prints the comparison of the example files.
+    p = github("1001", "since=2026-01-06")
+    assert p.returncode == 0 and p.stdout == cli("actions", "examples/actions.yml", "examples/actions-jobs.json", "examples/actions-history.json", "since=2026-01-06").stdout
+    completed = ["run", "list", "--workflow", "55", "--status", "completed", "--limit", "200", *listed]
+    assert sorted(map(json.loads, asked.read_text().splitlines())) == sorted(
+        [one for one in requests if one[0] == "api"] + [[*completed, "--created", "<2026-01-06"], [*completed, "--created", ">=2026-01-06"]])
+    asked.unlink()
+    # GitHub fails to answer now and then, so a job list gets three requests before the command stops.
+    assert github("1001", "since=2026-01-06", BUSY="2").stdout == p.stdout
+    asked.unlink()
+    assert refused(github("1001", "since=2026-01-06", BUSY="3"), b"HTTP 502") and asked.read_text().count("runs/1002/") == 3
+    asked.unlink()
+    assert refused(github("1001", "since=2026-02-30"), b"is not a day") and not asked.exists()
     p = github("404", root + "/no")
     assert refused(p, b"Not Found (HTTP 404)") and b"Check the run ID" in p.stderr
     asked.unlink()
@@ -492,8 +509,26 @@ with tempfile.TemporaryDirectory() as root:
     assert cli(*example, recorded, "examples/actions-jobs.json", recorded).stdout == more.stdout
     saved.write_bytes(more.stdout)
     assert b"then waited" in cli("explain", saved).stdout
-    # Without its rerun, the run to simulate cannot show that a failure was temporary.
     rerun = json.loads(recorded.read_bytes())
+    # Two periods: the run of 5 January, and the run of 6 January with its rerun. The second passes
+    # when both the build and the Windows job repeat the passing one of their two attempts.
+    p = cli(*example, recorded, "since=2026-01-06")
+    assert p.returncode == 0, p.stderr
+    rates = re.search(rb"tries that pass +100\.0% from 1 run +(\d+\.\d)% from 1 run\n", p.stdout)
+    assert rates and 20 < float(rates[1]) < 30, p.stdout
+    assert b"runs started         2026-01-05 to 2026-01-05   2026-01-06 to 2026-01-06\n" in p.stdout
+    assert b"      0 of 1      1 of 2   build\n" in p.stdout and b"fewer than 30 runs" in p.stdout
+    assert b"both periods use all of them: Lint, Browser tests, publish / upload\n" in p.stdout
+    # A rerun on a later day belongs to the day on which its run started.
+    later = Path(root, "later.json")
+    later.write_text(json.dumps(dict(rerun, jobs=[{k: v.replace("2026-01-06", "2026-01-07") if j["run_attempt"] == 2 and isinstance(v, str) else v
+                                                   for k, v in j.items()} for j in rerun["jobs"]])))
+    assert b"1 of 2   build\n" in cli(*example, later, "since=2026-01-06").stdout
+    for day, message in (("2026-01-07", b"No recorded run started since 2026-01-07. The runs are from 2026-01-05 to 2026-01-06."),
+                         ("2026-01-05", b"No recorded run started before 2026-01-05."), ("2026-02-30", b"is not a day"), ("26-1-1", b"is not a day")):
+        assert refused(cli(*example, later, "since=" + day), message), day
+    assert refused(cli(*example, "since=2026-01-06"), b"no recorded runs to compare")
+    # Without its rerun, the run to simulate cannot show that a failure was temporary.
     first = Path(root, "first.json")
     jobs = [j for j in rerun["jobs"] if j["run_attempt"] == 1]
     first.write_text(json.dumps(dict(total_count=len(jobs), jobs=jobs)))
@@ -570,6 +605,16 @@ with tempfile.TemporaryDirectory() as root:
     assert b"are not in the run to simulate, so they are left out: old? job\n" in stranger.stderr
     many = with_history(total_count=250, jobs=[dict(rerun["jobs"][0], id=1000 + i) for i in range(250)])
     assert len(histories(many)["changes"]) == 200 and b"newest 200 recorded attempts are used for: changes" in many.stderr
+    # In a comparison, each period keeps its own newest 200: here 250 builds without a runner, then 250 that pass.
+    halves = []
+    for start, day, build in ((1000, "2026-01-06", 205), (2000, "2026-01-08", 215)):
+        one = next(j for j in rerun["jobs"] if j["id"] == build)
+        one = {k: v.replace("2026-01-06", day) if isinstance(v, str) else v for k, v in one.items()}
+        halves.append(Path(root, f"half-{start}.json"))
+        halves[-1].write_text(json.dumps(dict(total_count=250, jobs=[dict(one, id=start + i, run_id=start + i) for i in range(250)])))
+    p = cli(*example, *halves, "since=2026-01-08")
+    assert b"  200 of 200    0 of 200   build\n" in p.stdout, p.stdout + p.stderr
+    assert b"0.0% from 200 runs" in p.stdout and b"newest 200 recorded attempts of each period are used for: build" in p.stderr
 
     for p, reason in [
         (cli(*example, "examples/demo.json"), b"History file 1 is not a job list"),

@@ -7,8 +7,12 @@ namespace dromograph
 pub struct Refusal { message: str }
 
 /// The imported flow, and what the reader should know before trusting it. `table`
-/// counts the recorded attempts of each job, and is empty without history files.
-pub struct Import { flow: Flow, warnings: Vec<str>, table: str }
+/// counts the recorded attempts of each job, and is empty without history files. `used`
+/// holds the attempts behind the `history` of each task, in the same order.
+pub struct Import { flow: Flow, warnings: Vec<str>, table: str, used: Vec<Vec<Used>> }
+
+/// A recorded attempt that is simulated, with its run and the day on which that run started.
+pub struct Used { past: Recorded, run: u64, day: str }
 
 // The fields this needs from `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs`.
 @derive(std.Json)
@@ -50,7 +54,7 @@ priv const FEW: u64 = 30
 @derive(Copy, Eq)
 priv enum Kind { Passed, Dropped, Temporary, Defect, Cancelled, Copied }
 
-priv struct Attempt { name: str, created: i64, kind: Kind, past: Recorded }
+priv struct Attempt { name: str, created: i64, kind: Kind, past: Recorded, run: u64, day: str }
 
 /// Printable ASCII only, so that a name from a file cannot control a terminal.
 priv fn clean(name: str) -> str {
@@ -382,10 +386,19 @@ priv fn kind_of(job: Record, run: Listing, created: i64, started: i64, completed
 
 priv fn ticks_between(from: i64, to: i64) -> u64 { std.num.clamp(to - from, 0, 1000000).to_u64() }
 
-/// Add the attempts of one run. Returns false if the file holds only part of the run.
-priv fn read_attempts(raw: str, place: str, mut seen: Set<u64>, mut all: Vec<Attempt>) -> bool fails { Refusal } {
+/// The day on which a run started, in UTC as GitHub gives it.
+priv fn first_day(run: Listing) -> str {
+    let opened = run.jobs[0].created_at.clone()
+    for job in run.jobs { if job.created_at < opened { opened = job.created_at.clone() } }
+    opened[0..std.num.min(opened.len(), 10)].clone()
+}
+
+/// Add the attempts of one run. `number` stands for a run without an ID. Returns false if the file holds only part of the run.
+priv fn read_attempts(raw: str, place: str, number: u64, mut seen: Set<u64>, mut all: Vec<Attempt>) -> bool fails { Refusal } {
     let run = read_listing(raw, place)?
     if run.total_count > run.jobs.len() { return false }
+    if run.jobs.is_empty() { return true }
+    let day = first_day(run)
     for job in run.jobs {
         let conclusion = job.conclusion ?? "skipped"
         if conclusion == "skipped" || !seen.insert(job.id) { continue }
@@ -395,7 +408,7 @@ priv fn read_attempts(raw: str, place: str, mut seen: Set<u64>, mut all: Vec<Att
         let kind = kind_of(job, run, created, started, completed)
         let past = if kind is .Dropped { Recorded { wait: ticks_between(created, completed), run: 0, passed: false } }
             else { Recorded { wait: ticks_between(created, started), run: std.num.max(ticks_between(started, completed), 1), passed: kind is .Passed } }
-        all.push(Attempt { name: job.name.clone(), created, kind, past })
+        all.push(Attempt { name: job.name.clone(), created, kind, past, run: job.run_id ?? number, day: day.clone() })
     }
     true
 }
@@ -435,15 +448,15 @@ priv fn source_of(run: Listing) -> Option<Source> {
     if parts.len() < 6 || parts[5] != "actions" { return .None }
     let workflow = clean(first.workflow_name ?? "")
     if workflow.is_empty() { return .None }
-    let opened = first.created_at.clone()
-    for job in run.jobs { if job.created_at < opened { opened = job.created_at.clone() } }
     .Some(Source { repository: shorten(clean("${parts[3]}/${parts[4]}"), SOURCE_MAX), workflow: shorten(workflow, SOURCE_MAX), run: id,
-        branch: shorten(clean(first.head_branch ?? ""), SOURCE_MAX), date: opened[0..10].clone() })
+        branch: shorten(clean(first.head_branch ?? ""), SOURCE_MAX), date: first_day(run) })
 }
+
+priv fn newest_of(all: Vec<Used>) -> Vec<Used> { all.slice(all.len() - std.num.min(all.len(), HISTORY_MAX), all.len()) }
 
 /// Make a flow from one run. `history` holds the job lists of more runs. With at
 /// least one, each task gets the recorded attempts of the job with its name.
-pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import fails { Refusal } {
+pub fn import_actions(workflow: str, listing: str, history: Vec<str>, since: Option<str> = .None) -> Import fails { Refusal } {
     let recipes = read_recipes(workflow)?
     let every = read_run(listing, recipes)?
     // The first task in a flow starts first, so keep the order of the real run.
@@ -462,9 +475,9 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
     // Read the run itself last. A history file can also hold its reruns, which show
     // that a failure was temporary.
     for i in 0..history.len() {
-        if !read_attempts(history[i], "History file ${i + 1}", mut seen, mut attempts)? { partial += 1 }
+        if !read_attempts(history[i], "History file ${i + 1}", i, mut seen, mut attempts)? { partial += 1 }
     }
-    if !history.is_empty() { let _ = read_attempts(listing, "The second file", mut seen, mut attempts)? }
+    if !history.is_empty() { let _ = read_attempts(listing, "The second file", history.len(), mut seen, mut attempts)? }
     // Make the order of the files irrelevant.
     attempts.sort_by { a, b => a.created.cmp(b.created) }
 
@@ -480,6 +493,7 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
     let table = ""
     let renamed: u64 = 0
     let tasks: Vec<Job> = []
+    let used: Vec<Vec<Used>> = []
     for i in 0..jobs.len() {
         let job = jobs[i]
         let deps: Vec<str> = []
@@ -493,31 +507,36 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
             fail Refusal { message: "The needs of \"${names[i]}\" do not fit its times: GitHub created it at ${job.created - opened} s, but its needs ended at ${ready - opened} s. Use the workflow file from the commit of the run." }
         }
         let own = attempts.filter { one => one.name == job.name }
-        let usable: Vec<Recorded> = []
+        let usable: Vec<Used> = []
         let passes = count(own, .Passed) + count(own, .Temporary)
         let lenient = can_fail(recipes[job.recipe], job.name)
         for one in own {
             if lenient && one.kind is .Temporary | .Defect {
-                usable.push(Recorded { passed: true, ..one.past })
+                usable.push(Used { past: Recorded { passed: true, ..one.past }, run: one.run, day: one.day.clone() })
                 if !forgiven.contains(names[i]) { forgiven.push(names[i].clone()) }
-            } else if one.kind is .Passed | .Dropped | .Temporary || one.kind is .Defect && passes == 0 { usable.push(one.past) }
+            } else if one.kind is .Passed | .Dropped | .Temporary || one.kind is .Defect && passes == 0 { usable.push(Used { past: one.past, run: one.run, day: one.day.clone() }) }
         }
         if !history.is_empty() {
             table.push(table_row(names[i], own))
-            if !usable.is_empty() && !usable.any({ past => past.passed }) { hopeless.push(names[i].clone()) }
+            if !usable.is_empty() && !usable.any({ one => one.past.passed }) { hopeless.push(names[i].clone()) }
             else if usable.len() < FEW { few.push("${names[i]} (${usable.len()})") }
         }
-        if usable.len() > HISTORY_MAX {
-            cut.push(names[i].clone())
-            usable = usable.slice(usable.len() - HISTORY_MAX, usable.len())
-        }
+        let recorded = usable.len()
+        if since is .Some(day) {
+            // Each period has its own limit, so that many new attempts do not push out the old ones.
+            let kept = newest_of(usable.filter { one => one.day < day })
+            for one in newest_of(usable.filter { one => one.day >= day }) { kept.push(one.clone()) }
+            usable = move kept
+        } else { usable = newest_of(usable) }
+        if usable.len() < recorded { cut.push(names[i].clone()) }
         // Recorded attempts bring their own waits and results.
         let fixed = usable.is_empty()
         if fixed && broke(job) { broken.push(names[i].clone()) }
         if fixed && job.started - ready > LONG_WAIT { slow.push("${names[i]} (${job.started - ready} s)") }
         if names[i] != job.name { renamed += 1 }
         tasks.push(Job { id: names[i].clone(), deps: move deps, ticks: std.num.max(job.completed - ready, 1).to_u64(),
-            units: 1, cost: 1, timeout: 1000000, retries: 0, fail_pct: 0, history: move usable })
+            units: 1, cost: 1, timeout: 1000000, retries: 0, fail_pct: 0, history: newest_of(usable).map({ one => one.past }) })
+        used.push(move usable)
     }
 
     let warnings: Vec<str> = []
@@ -536,13 +555,13 @@ pub fn import_actions(workflow: str, listing: str, history: Vec<str>) -> Import 
     if !forgiven.is_empty() { warnings.push("These jobs have continue-on-error, so their failures on a runner count as passes. An expression there counts as true, unless it is matrix.NAME == 'value' and the job name shows the value: ${listed(forgiven)}") }
     if !hopeless.is_empty() { warnings.push("These jobs never passed in the recorded attempts, so they always fail in the simulation: ${listed(hopeless)}") }
     if !few.is_empty() { warnings.push("These jobs have fewer than $FEW recorded attempts to repeat, so their rates are uncertain: ${listed(few)}") }
-    if !cut.is_empty() { warnings.push("Only the newest $HISTORY_MAX recorded attempts are used for: ${listed(cut)}") }
+    if !cut.is_empty() { warnings.push("Only the newest $HISTORY_MAX recorded attempts ${if since.is_some() { "of each period " } else { "" }}are used for: ${listed(cut)}") }
 
     let source = source_of(read_listing(listing, "The second file")?)
     let flow = Flow { source: move source, seed: 0, workers: tasks.len(), capacity: tasks.len(), budget: 1000000000, cancel: 0, tasks: move tasks }
     let problem = validate(flow)
     if problem != "" { fail Refusal { message: "The run does not make a valid workflow: $problem" } }
-    Import { flow: move flow, warnings: move warnings, table: if table.is_empty() { table } else { "$TABLE_HEAD$table" } }
+    Import { flow: move flow, warnings: move warnings, table: if table.is_empty() { table } else { "$TABLE_HEAD$table" }, used: move used }
 }
 
 /// A flow as JSON with one task per line, which is easy to edit by hand. Recorded

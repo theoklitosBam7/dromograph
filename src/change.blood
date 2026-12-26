@@ -191,21 +191,27 @@ pub fn changed_flow(f: Flow, edits: Vec<Edit>) -> Flow {
     move result
 }
 
+/// The rows as a table with two named columns.
+pub fn compared_table(rows: Vec<Compared>, first: str, second: str) -> str {
+    let left: u64 = 0
+    let middle = first.len()
+    for row in rows {
+        left = std.num.max(left, row.name.len())
+        middle = std.num.max(middle, row.before.len())
+    }
+    let result = "${fit("", left)}   ${fit(first, middle)}   $second\n"
+    for row in rows { result.push("${fit(row.name, left)}   ${fit(row.before, middle)}   ${row.after}\n") }
+    move result
+}
+
 /// What `what-if` prints below the title.
 pub fn what_if_report(t: Trace, edits: Vec<Edit>) -> str needs { std.tasks.Tasks } {
     let changed = changed_flow(t.flow, edits)
     let before = odds(t.flow, tries(t.flow, t.version))
     let (all, focus) = survey(changed, t.version)
     let rows = compare(t.flow, before, odds(changed, all))
-    let left: u64 = 0
-    let middle: u64 = 3
-    for row in rows {
-        left = std.num.max(left, row.name.len())
-        middle = std.num.max(middle, row.before.len())
-    }
     let one = edits.len() == 1
-    let result = "${question(t.flow, edits)}\n\n${fit("", left)}   ${fit("now", middle)}   changed\n"
-    for row in rows { result.push("${fit(row.name, left)}   ${fit(row.before, middle)}   ${row.after}\n") }
+    let result = "${question(t.flow, edits)}\n\n${compared_table(rows, "now", "changed")}"
     if no_effect(rows) { result.push(if one { "\nThis change does not alter these results.\n" } else { "\nThese changes do not alter these results.\n" }) }
     if t.version == 1 { result.push("\nThis old trace has correlated failures, so these rates can mislead.\n") }
     result.push(if one { "\nAfter this change:\n" } else { "\nAfter these changes:\n" })

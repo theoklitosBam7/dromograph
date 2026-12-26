@@ -44,6 +44,17 @@ priv fn ask(args: Vec<str>) -> std.Result<str, Refusal> needs { std.sys.Process 
     .Err(Refusal { message: "gh could not read from GitHub:\n${std.text.join(lines, "\n")}" })
 }
 
+// Among hundreds of requests, GitHub fails to answer a few. They only read, so ask again.
+priv fn ask_again(args: Vec<str>) -> std.Result<str, Refusal> needs { std.sys.Process } {
+    for _ in 0..2 {
+        match move ask(args) {
+            .Ok(text) => return .Ok(text)
+            .Err(problem) => if !problem.message.contains("(HTTP 5") { return .Err(problem) }
+        }
+    }
+    ask(args)
+}
+
 priv fn gh_text(args: Vec<str>) -> str needs { std.sys.Process } fails { Refusal } {
     match move ask(args) {
         .Ok(text) => text
@@ -67,8 +78,11 @@ pub fn workflow_names() -> Vec<str> needs { std.sys.Process } fails { Refusal } 
     move names
 }
 
-priv fn runs_of(name: str, status: str, limit: str) -> Vec<Candidate> needs { std.sys.Process } fails { Refusal } {
-    let reply = gh_text(["run", "list", "--workflow", name.clone(), "--status", status.clone(), "--limit", limit.clone(), "--json", "databaseId,attempt"])?
+// `created` limits the days on which the runs started, such as ">=2026-12-22".
+priv fn runs_of(name: str, status: str, limit: str, created: Option<str> = .None) -> Vec<Candidate> needs { std.sys.Process } fails { Refusal } {
+    let args: Vec<str> = ["run", "list", "--workflow", name.clone(), "--status", status.clone(), "--limit", limit.clone(), "--json", "databaseId,attempt"]
+    if created is .Some(days) { args.push("--created"); args.push(days.clone()) }
+    let reply = gh_text(args)?
     std.json.decode<Vec<Candidate>>(reply) catch { std.json.Bad { .. } => fail unexpected() }
 }
 
@@ -81,8 +95,9 @@ priv fn newest(name: str) -> u64 needs { std.sys.Process } fails { Refusal } {
 }
 
 /// Read one run and up to 60 recent runs of the same workflow. `which` is the ID of
-/// the run, or the name of a workflow for its newest good run.
-pub fn download(which: str) -> Download needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Refusal } {
+/// the run, or the name of a workflow for its newest good run. With a day in `since`,
+/// read up to 200 runs from before that day and up to 200 since.
+pub fn download(which: str, since: Option<str>) -> Download needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Refusal } {
     let id: Option<u64> = try std.num.parse_u64(which)
     let run = if id is .Some(given) { given } else { newest(which)? }
     let about = gh_text(["api", "--method", "GET", "$RUNS_API/$run"])?
@@ -98,12 +113,15 @@ pub fn download(which: str) -> Download needs { std.sys.Process, std.sys.Stdio, 
     // The import needs the times of one attempt, and a rerun can repeat only some jobs.
     let jobs = gh_text(["api", "--method", "GET", "$RUNS_API/$run/attempts/1/jobs?per_page=100"])?
 
-    let finished = runs_of("${commit.workflow_id}", "completed", "60")?
-    std.sys.Stdio.eprintln("Reading run $run and the jobs of ${finished.len()} recent runs with gh...")
+    let finished: Vec<Candidate> = []
+    if since is .Some(day) {
+        for created in ["<$day", ">=$day"] { for one in runs_of("${commit.workflow_id}", "completed", "200", .Some(created.clone()))? { finished.push(one) } }
+    } else { finished = runs_of("${commit.workflow_id}", "completed", "60")? }
+    std.sys.Stdio.eprintln("Reading run $run and the jobs of ${finished.len()} ${if since.is_some() { "" } else { "recent " }}runs with gh...${if finished.len() > 100 { " This can take a few minutes." } else { "" }}")
     let calls: Vec<Vec<str>> = []
     for one in finished { calls.push(["api", "--method", "GET", "$RUNS_API/${one.databaseId}/jobs?per_page=100&filter=all"]) }
     let history: Vec<str> = []
-    for reply in move std.tasks.par_map_dynamic(calls, 1, ask) {
+    for reply in move std.tasks.par_map_dynamic(calls, 1, ask_again) {
         match move reply {
             .Ok(text) => history.push(text)
             .Err(problem) => fail problem

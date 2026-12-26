@@ -28,6 +28,8 @@ priv const USAGE: str = """
       github NAME [FILE]  read the recent runs of that workflow with gh, and open the
                           window; with FILE, save a flow file there instead.
                           NAME can also be the ID of a run, to choose it yourself
+      github NAME since=2026-12-22
+                          compare the runs before a day with the runs since
       actions WORKFLOW JOBS [HISTORY...]
                           print a flow file made from a finished GitHub Actions run;
                           job lists of more runs add recorded waits and failures
@@ -139,8 +141,10 @@ priv fn cli(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
         return 0
     }
     if a.len() >= 3 && a[0] == "actions" {
+        let since = since_day(a[a.len() - 1])?
         let history: Vec<str> = []
-        for i in 3..a.len() { history.push(read_file(a[i])?) }
+        for i in 3..a.len() - (if since.is_some() { 1 } else { 0 }) { history.push(read_file(a[i])?) }
+        if since is .Some(day) { return periods(read_file(a[1])?, read_file(a[2])?, history, day)? }
         return actions(read_file(a[1])?, read_file(a[2])?, history)?
     }
     if !a.is_empty() && a[0] == "what-if" && a.len() < 4 {
@@ -202,6 +206,16 @@ priv fn actions(workflow: str, listing: str, history: Vec<str>) -> u8 needs { st
     0
 }
 
+// Compare the runs before a day with those since, in place of a flow file.
+priv fn periods(workflow: str, listing: str, history: Vec<str>, day: str) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Refusal } {
+    let found = import_actions(workflow, listing, history, .Some(day.clone()))?
+    let report = period_report(found, day)?
+    for warning in found.warnings { std.sys.Stdio.eprintln("Warning: $warning") }
+    print_title(Trace { version: VERSION, flow: found.flow.clone(), events: [] }, "GitHub Actions run")?
+    std.sys.Stdio.write_out(report)?
+    0
+}
+
 // List the workflows, or import one and open it. Given a file, save it there instead.
 priv fn github(a: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, ui.WindowHost } fails { std.sys.IoError, Refusal } {
     if a.len() == 1 {
@@ -211,9 +225,14 @@ priv fn github(a: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sy
         std.sys.Stdio.eprintln("\nTo look at one, run: dromograph github \"NAME\"")
         return 0
     }
+    let since: Option<str> = if a.len() == 3 { since_day(a[2])? } else { .None }
+    if since is .Some(day) {
+        let found = download(a[1], since)?
+        return periods(found.workflow, found.jobs, found.history, day)?
+    }
     let taken = "Choose a new file in a directory you can write to."
     if a.len() == 3 && std.sys.Fs.exists(a[2])? { return refuse("${clean(a[2])} exists. $taken") }
-    let found = download(a[1])?
+    let found = download(a[1], .None)?
     let flow = imported(found.workflow, found.jobs, found.history)?
     let path = if a.len() == 3 { a[2].clone() } else { std.path.join(std.sys.temp_dir(), "dromograph-${found.run}-${std.sys.Process.pid()}.json") }
     if !publish(path, flow_text(flow))? { return refuse("Cannot save ${clean(path)}. $taken") }

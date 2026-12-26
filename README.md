@@ -73,6 +73,12 @@ dromograph github "CI"
 
 The second command starts from the newest run that passed without a rerun, adds the waits and failures of the 60 most recent runs, and opens the window. To choose the first run yourself, give a run ID from `gh run list` in place of the name. To keep the result, add a file name, such as `dromograph github "CI" flow.json`. The saved file is a flow file, which the other commands can open.
 
+To see whether the workflow became worse, or whether a change to it helped, give a day. This compares the runs before that day with the runs since, and shows the number of runs beside each pass rate:
+
+```sh
+dromograph github "CI" since=2026-12-22
+```
+
 This is the only command that uses the network. It only reads from GitHub, and `gh` keeps your sign-in. See [what it can access](docs/reference.md#what-dromograph-github-can-access).
 
 ## Decide what to change
@@ -106,7 +112,7 @@ You can also change the time of a job, remove its failures, or skip a job it nee
 
 | Command | Result |
 | --- | --- |
-| `dromograph github` | Lists your workflows, or reads the runs of one |
+| `dromograph github` | Lists your workflows, reads the runs of one, or compares its runs before and since a day |
 | `dromograph gui FILE` | Opens a flow file in the window |
 | `dromograph tui FILE` | Opens it in the terminal |
 | `dromograph explain FILE` | Prints what to fix first, and what decided the finish time |
