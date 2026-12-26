@@ -8,15 +8,44 @@ priv fn trace_schema() -> str {
     r#"{"type":"object","properties":{"version":{"enum":[1,2,3]},"flow":"FLOW","events":{"type":"array","maxItems":256,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":0},"task":{"type":"integer","minimum":0},"attempt":{"type":"integer","minimum":0},"active":{"type":"integer","minimum":0},"units":{"type":"integer","minimum":0},"spent":{"type":"integer","minimum":0},"state":{"type":"string"}},"required":["tick","task","attempt","active","units","spent","state"],"additionalProperties":false}}},"required":["version","flow","events"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema())
 }
 
-priv fn what_if_schema() -> str {
-    r#"{"type":"object","properties":{"flow":"FLOW","job":{"type":"string","maxLength":100},"time":{"type":"integer","minimum":10,"maximum":200},"at_once":{"type":"boolean"},"no_failures":{"type":"boolean"},"skip":{"type":"array","items":{"type":"string"},"maxItems":32}},"required":["flow","job"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema())
+// The fields of one change, for `what_if` itself and for each entry of `made`.
+priv const CHANGE_FIELDS: str = r#""job":{"type":"string","maxLength":100},"time":{"type":"integer","minimum":10,"maximum":200},"at_once":{"type":"boolean"},"no_failures":{"type":"boolean"},"skip":{"type":"array","items":{"type":"string"},"maxItems":32}"#
+
+priv fn made_schema() -> str {
+    r#"{"type":"array","items":{"type":"object","properties":{CHANGE},"required":["job"],"additionalProperties":false}}"#.replace("CHANGE", CHANGE_FIELDS)
 }
 
-/// The arguments of `what_if`. `job` and `skip` are complete names.
+priv fn improve_schema() -> str {
+    r#"{"type":"object","properties":{"flow":"FLOW","made":"MADE"},"required":["flow"],"additionalProperties":false}"#.replace(r#""FLOW""#, flow_schema()).replace(r#""MADE""#, made_schema())
+}
+
+priv fn what_if_schema() -> str {
+    r#"{"type":"object","properties":{"flow":"FLOW","made":"MADE",CHANGE},"required":["flow","job"],"additionalProperties":false}"#.replace("CHANGE", CHANGE_FIELDS).replace(r#""FLOW""#, flow_schema()).replace(r#""MADE""#, made_schema())
+}
+
+/// One change to one job. `job` and `skip` are complete names.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Change {
+    job: str
+    @std.Json(omit_empty) time: Option<u64> = .None
+    @std.Json(omit_empty) at_once: Option<bool> = .None
+    @std.Json(omit_empty) no_failures: Option<bool> = .None
+    @std.Json(omit_empty) skip: Vec<str> = []
+}
+
+/// The arguments of `improve`. `made` holds the changes so far.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Start { flow: Flow, @std.Json(omit_empty) made: Vec<Change> = [] }
+
+/// The arguments of `what_if`: a `Start` and the fields of the `Change` to test.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct Question {
-    flow: Flow, job: str
+    flow: Flow
+    @std.Json(omit_empty) made: Vec<Change> = []
+    job: str
     @std.Json(omit_empty) time: Option<u64> = .None
     @std.Json(omit_empty) at_once: Option<bool> = .None
     @std.Json(omit_empty) no_failures: Option<bool> = .None
@@ -78,20 +107,78 @@ priv fn forecast(f: Flow) -> Forecast needs { std.tasks.Tasks } {
         sizes: map.cells.clone(), failing_seeds: failing_seeds(all), fix_first: fix_first(f, focus) }
 }
 
-/// All tries before and after a change to one job. `fix_first` is for the changed workflow.
+/// A workflow with changes. `now` is `opened` with all `edits`, at most one for each job.
+priv struct Changed { opened: Flow, now: Flow, edits: Vec<Edit> }
+
+// Add one change and return it alone. A new time replaces the earlier one of the same
+// job, and always counts from the recorded time.
+priv fn Changed.add(mut all: Changed, c: Change) -> Edit fails { Refusal } {
+    let task = index_of(all.opened, c.job)
+    if task == all.opened.tasks.len() { fail Refusal { message: "No job has this name" } }
+    let old = edit_in(all.edits, task)
+    let e = Edit { task, time: c.time ?? 100, at_once: c.at_once ?? false, no_failures: c.no_failures ?? false, skipped: c.skip.clone() }
+    if old.time != 100 && c.time == .Some(100) { fail Refusal { message: "To go back to the recorded time, leave the earlier time out of made." } }
+    check_edit(all.opened, e)?
+    let new = merged(all.edits, e)
+    if e.time != 100 { new.time = e.time }
+    if new == old { fail Refusal { message: "Nothing changes, because made already has this change." } }
+    all.now.tasks[task] = changed_job(all.opened.tasks[task], new)
+    all.edits = all.edits.filter { one => one.task != task }
+    all.edits.push(move new)
+    move e
+}
+
+priv fn with_changes(f: Flow, made: Vec<Change>) -> Changed fails { Refusal } {
+    let all = Changed { opened: f.clone(), now: f.clone(), edits: [] }
+    for c in made { let _ = all.add(c)? }
+    move all
+}
+
+/// All tries before and after one more change. `before` includes the changes in `made`,
+/// and `fix_first` is for the workflow after all changes.
 @derive(std.Json)
 priv struct Answer { question: str, tries: u64, before: Odds, after: Odds, fix_first: FixFirst }
 
 priv fn answer(q: Question) -> Answer needs { std.tasks.Tasks } fails { Refusal } {
-    let task = index_of(q.flow, q.job)
-    if task == q.flow.tasks.len() { fail Refusal { message: "No job has this name" } }
-    let e = Edit { task, time: q.time ?? 100, at_once: q.at_once ?? false, no_failures: q.no_failures ?? false, skipped: q.skip.clone() }
-    check_edit(q.flow, e)?
-    let changed = q.flow.clone()
-    changed.tasks[task] = changed_job(q.flow.tasks[task], e)
-    let (all, focus) = survey(changed, VERSION)
-    Answer { question: question(q.flow, [move e]), tries: TRIES, before: odds(q.flow, tries(q.flow, VERSION)),
-        after: odds(changed, all), fix_first: fix_first(changed, focus) }
+    let all = with_changes(q.flow, q.made)?
+    let before = all.now.clone()
+    let e = all.add(Change { job: q.job.clone(), time: q.time, at_once: q.at_once, no_failures: q.no_failures, skip: q.skip.clone() })?
+    let (after, focus) = survey(all.now, VERSION)
+    Answer { question: question(q.flow, [move e]), tries: TRIES, before: odds(before, tries(before, VERSION)),
+        after: odds(all.now, after), fix_first: fix_first(all.now, focus) }
+}
+
+/// One of the best changes. `both` counts the tries that pass before and after it, and
+/// `sooner` those of them that finish sooner. `saved` is the average time saved in `both`.
+@derive(std.Json)
+priv struct Improvement { summary: str, change: Change, after: Odds, saved: u64, sooner: u64, both: u64 }
+
+/// The best single changes, best first. `useless` of the `tested` changes are no improvement.
+@derive(std.Json)
+priv struct Improvements { tries: u64, tested: u64, useless: u64, before: Odds, more_pass: Vec<Improvement>, finish_sooner: Vec<Improvement> }
+
+priv fn improvements(f: Flow, best: Vec<Tested>) -> Vec<Improvement> {
+    let all: Vec<Improvement> = []
+    for one in best {
+        let e = one.edit
+        let j = f.tasks[e.task]
+        let change = Change { job: j.id.clone(), skip: e.skipped.clone() }
+        if e.time != 100 { change.time = .Some(e.time) }
+        if e.at_once { change.at_once = .Some(true) }
+        if e.no_failures { change.no_failures = .Some(true) }
+        all.push(Improvement { summary: statement(j, e), change: move change, after: one.odds,
+            saved: one.gain.saved, sooner: one.gain.sooner, both: one.gain.both })
+    }
+    move all
+}
+
+priv fn improve(q: Start) -> Improvements needs { std.tasks.Tasks } fails { Refusal } {
+    let all = with_changes(q.flow, q.made)?
+    let before = tries(all.now, VERSION)
+    let s = Search.open(all.opened, all.edits)
+    s.advance(all.opened, all.now, all.edits, before, VERSION, s.edits.len())
+    Improvements { tries: TRIES, tested: s.tested, useless: s.useless, before: odds(all.now, before),
+        more_pass: improvements(all.opened, s.safer), finish_sooner: improvements(all.opened, s.faster) }
 }
 
 priv fn flow_problem(f: Flow) -> str { if f.tasks.len() > 32 { "Maximum 32 tasks" } else { validate(f) } }
@@ -103,6 +190,13 @@ priv fn handle(call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.tasks.Tasks }
             return mcp.Tool.Result.error("Trace exceeds limits or does not replay")
         }
         return mcp.Tool.Result.structured(Verdict { valid: true })?
+    }
+    if call.name == "improve" {
+        let q = call.decode<Start>() ?? return mcp.Tool.Result.error("Invalid inline workflow or change")
+        let problem = flow_problem(q.flow)
+        if problem != "" { return mcp.Tool.Result.error(problem) }
+        let found = improve(q) catch { Refusal { message } => return mcp.Tool.Result.error(message) }
+        return mcp.Tool.Result.structured(found)?
     }
     if call.name == "what_if" {
         let q = call.decode<Question>() ?? return mcp.Tool.Result.error("Invalid inline workflow or change")
@@ -132,7 +226,8 @@ pub fn serve() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
             mcp.Tool.new("simulate", "Return a deterministic simulated trace.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("explain", "Simulate an inline workflow and list the attempts that decided its finish time, with the reason each one started when it did.", mcp.Schema.parse(flow_schema())?),
             mcp.Tool.new("forecast", "Simulate an inline workflow with 1000 seeds at every useful worker count and capacity. Returns pass counts out of 1000, finish ticks, the smallest best pool, the first 20 failing seeds and fix_first: which job fails the most tries, and which takes the most time in passing ones. Pass rates are estimates, usually within 3 points for the simulated model.", mcp.Schema.parse(flow_schema())?),
-            mcp.Tool.new("what_if", "Change one job of an inline workflow and compare 1000 simulated tries before and after. Use this to test a fix instead of editing history, because edited history gives every try different random draws. Give the complete job name and at least one change: time is the new run time in percent of the present one, at_once removes recorded waits for a runner, no_failures removes its failures, and skip lists needs to remove. Returns pass counts out of 1000, finish ticks, and fix_first for the changed workflow. The results are estimates.", mcp.Schema.parse(what_if_schema())?),
+            mcp.Tool.new("improve", "Find the best single changes to an inline workflow. Tests every job at 50 percent of its run time, with a runner at once, without failures and without each of its needs, one change at a time, with 1000 simulated tries each. Returns up to five changes that make more tries pass (more_pass) and up to five that save the most time without a lower pass rate (finish_sooner), best first. To look for the best next change, add a change object to the list made and call improve again: the results then start from all changes in made. To test a change with other values, pass the fields of its change object to what_if, with the same flow and made. saved is the average number of ticks saved over the tries that pass before and after (both), and sooner counts those that finish sooner: if sooner is small, a few slow tries give the average. Tell the user that 50 percent is only a test value, that a job can have a good reason for a need, so check it before removing it, and that the savings of several changes do not add up. The results are estimates.", mcp.Schema.parse(improve_schema())?),
+            mcp.Tool.new("what_if", "Change one job of an inline workflow and compare 1000 simulated tries before and after. Use this to test a fix instead of editing history, because edited history gives every try different random draws. Give the complete job name and at least one change: time is the new run time in percent of the present one, at_once removes recorded waits for a runner, no_failures removes its failures, and skip lists needs to remove. The optional list made holds changes that are already chosen, to this job or others: before includes them, and after adds the new change. A new time replaces an earlier one for the same job, and always counts from the recorded time. Returns pass counts out of 1000, finish ticks, and fix_first for the workflow after all changes. The results are estimates.", mcp.Schema.parse(what_if_schema())?),
             mcp.Tool.new("replay", "Check an inline trace, version 1, 2 or 3.", mcp.Schema.parse(trace_schema())?)
         ])?
         let config = mcp.Session.Config.new("dromograph", "0.1.0")

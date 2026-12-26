@@ -54,7 +54,7 @@ Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.23 keep
 | 800 sampled histories, half with recorded attempts | The deciding chain covers every tick from zero to the finish |
 | Summary of what to fix first | Exact failures, times and lines for one workflow with the version 1 draw, each reason in the text, and for 12 sampled workflows that every try and every tick is counted. The smoke tests count the failures of two workflows separately |
 | Changes to one job | Every replaced attempt worked out by hand, and a workflow in which only the tries without a runner change. The smoke tests calculate the pass count, median and p95 of two changed workflows separately, for `what-if` and the MCP tool, and check the refusals |
-| The best change | The list of changes for one workflow, and the time saved for tries worked out by hand. The smoke tests calculate the time saved and the share of tries that finish sooner separately for one change |
+| The best change | The list of changes for one workflow, and the time saved for tries worked out by hand. The smoke tests calculate the time saved and the share of tries that finish sooner separately for one change, for the command and the MCP tool, and check that `what_if` gives the same results for every change that the tool lists. They also check earlier changes in `made`: two to the same job, a new time, a second change to another job, and the refusals |
 | Timelines worked out by hand | Every event for a recorded pass, failure, missing runner, timeout and cancelled wait |
 | Exact probabilities | Pass rates within 4.5 points for three independent tasks and for one task with a retry |
 | Odds worked out by hand | Pass counts, median and p95 for one workflow with the version 1 draw |

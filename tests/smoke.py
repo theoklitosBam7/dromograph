@@ -200,13 +200,15 @@ r = rpc([init, ready, request(2,"tools/list"), call(3,"simulate",flow),
          call(19,"what_if",dict(flow=history,job="tes",time=50)), call(20,"what_if",dict(flow=history,job="test")),
          call(21,"what_if",dict(flow=history,job="test",time=5)), call(22,"what_if",dict(flow=history,job="test",skip=["lint"])),
          call(23,"what_if",dict(flow=history,job="lint",at_once=True)), call(24,"what_if",dict(flow=history,job="test",time=50,path="x")),
-         call(25,"what_if",dict(flow=dict(flow,workers=0),job="test",time=50)), "{"])
+         call(25,"what_if",dict(flow=dict(flow,workers=0),job="test",time=50)),
+         call(26,"improve",dict(flow=history)), call(27,"improve",dict(flow=dict(flow,workers=0))), call(28,"improve",dict(flow=flow,path="x")),
+         call(29,"improve",dict(flow=dict(flow,tasks=flow["tasks"]*9))), "{"])
 assert r[1]["result"]["protocolVersion"] == "2025-11-25"
-assert {t["name"] for t in r[2]["result"]["tools"]} == {"validate","simulate","explain","forecast","what_if","replay"}
+assert {t["name"] for t in r[2]["result"]["tools"]} == {"validate","simulate","explain","forecast","improve","what_if","replay"}
 assert r[3]["result"]["structuredContent"] == trace
 for i in (4,5,12,13):
     assert r[i]["result"]["structuredContent"]["valid"]
-for i in (6,7,8,9,15,16,*range(19,26)):
+for i in (6,7,8,9,15,16,*range(19,26),27,28,29):
     assert r[i]["result"]["isError"]
 why = r[10]["result"]["structuredContent"]
 assert [(s["task"], s["attempt"], s["start"], s["end"]) for s in why["steps"]] == [
@@ -269,6 +271,40 @@ for i, entries in [(17, [(0,2,True), (0,1,True), (0,2,True)]), (18, [(0,2,True),
     assert got(found["before"]) == expected([(0,4,True), (3,2,True), (9,0,False)])
     assert got(found["after"]) == expected(entries), (i, found["after"], expected(entries))
     assert found["tries"] == 1000 and found["question"].startswith("What if test takes 50% of its time")
+# The best changes: one counted here, try by try, and each accepted by what_if with the same results.
+best = r[26]["result"]["structuredContent"]
+now, then = finishes([(0,4,True), (3,2,True), (9,0,False)]), finishes([(0,4,True), (0,2,True), (0,4,True)])
+both = [(a, b) for a, b in zip(now, then) if a and b]
+assert best["tries"] == 1000 and best["tested"] == 9 and got(best["before"]) == expected([(0,4,True), (3,2,True), (9,0,False)])
+assert [(one["change"], one["both"], one["sooner"], one["saved"]) for one in best["more_pass"]] == [
+    (dict(job="test", at_once=True), len(both), sum(b < a for a, b in both), round(sum(a - b for a, b in both) / len(both)))]
+listed = best["more_pass"] + best["finish_sooner"]
+again = rpc([init, ready, *(call(i + 2, "what_if", dict(one["change"], flow=history)) for i, one in enumerate(listed))])
+assert len(best["finish_sooner"]) == 5 and {key for one in listed for key in one["change"]} == {"job", "time", "at_once", "skip"}
+for i, one in enumerate(listed):
+    tested = again[i + 2]["result"]["structuredContent"]
+    assert tested["after"] == one["after"] and tested["question"] == f"What if {one['summary']}?"
+# Changes in made count before the new one. For the same job they combine, and a new time replaces the old one.
+half, at_once = dict(job="test", time=50), dict(job="test", at_once=True)
+example = json.loads(cli("example").stdout)
+runner = dict(job="build", at_once=True)
+bad = [[dict(half, job="tes")], [half, half], [dict(half, time=5)], [dict(half, path="x")], [dict(job="test")]]
+more = rpc([init, ready, call(2,"what_if",dict(at_once, flow=history, made=[half])), call(3,"what_if",dict(half, time=125, flow=history, made=[half])),
+            call(4,"improve",dict(flow=history, made=[at_once])), call(5,"improve",dict(flow=example, made=[runner])),
+            call(6,"what_if",dict(job="Test on windows-latest", no_failures=True, flow=example, made=[runner])),
+            call(7,"what_if",dict(half, flow=history, made=[half])), call(8,"what_if",dict(half, time=100, at_once=True, flow=history, made=[half])),
+            *(call(10 + i, "improve", dict(flow=history, made=made)) for i, made in enumerate(bad))])
+for i, entries in [(2, [(0,2,True), (0,1,True), (0,2,True)]), (3, [(0,5,True), (3,2,True), (9,0,False)])]:
+    found = more[i]["result"]["structuredContent"]
+    assert got(found["before"]) == expected([(0,2,True), (3,1,True), (9,0,False)]) and got(found["after"]) == expected(entries), i
+later = more[4]["result"]["structuredContent"]
+assert later["tested"] == 8 and got(later["before"]) == expected([(0,4,True), (0,2,True), (0,4,True)])
+# The best second change to the example repairs every try.
+second, both_made = more[5]["result"]["structuredContent"], more[6]["result"]["structuredContent"]
+assert second["more_pass"][0]["change"] == dict(job="Test on windows-latest", no_failures=True)
+assert second["before"] == both_made["before"] and second["more_pass"][0]["after"] == both_made["after"] and both_made["after"]["passed"] == 1000
+for i in (7, 8, *range(10, 15)):
+    assert more[i]["result"]["isError"], i
 assert r[None]["error"]["code"] == -32700
 meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28",
         "io.modelcontextprotocol/clientCapabilities":{}}

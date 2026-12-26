@@ -317,10 +317,24 @@ Use a directory you trust. This does not protect against hostile changes to the 
 | `simulate` | A workflow | The complete trace |
 | `explain` | A workflow | The attempts that decided the finish time, with reasons |
 | `forecast` | A workflow | Pass counts out of 1,000 and finish times for each pool size, the best size, the seeds of the first 20 tries that fail now, and [what to fix first](#what-to-fix-first) with the counts for each job |
-| `what_if` | `flow`, `job` and at least one of `time`, `at_once`, `no_failures` and `skip` | The results of 1,000 tries before and after [the change](#change-one-job), and what to fix first after it |
+| `improve` | `flow`, and optionally `made` | [The best changes](#find-the-best-change): up to five that make more tries pass (`more_pass`) and up to five that save the most time (`finish_sooner`). Each has the results after it, and a `change` for `what_if` or `made` |
+| `what_if` | `flow`, `job` and at least one of `time`, `at_once`, `no_failures` and `skip`, and optionally `made` | The results of 1,000 tries before and after [the change](#change-one-job), and what to fix first after it |
 | `replay` | A trace | Whether the trace replays |
 
-The arguments object is the content of a [flow file](#flow-files) or a trace, except for `what_if`. There, `flow` holds the flow file, and `job` and the list `skip` need complete names. `time` is a number from 10 to 200, and `at_once` and `no_failures` are true or false. Results contain `structuredContent` and the same data as JSON text.
+The arguments object is the content of a [flow file](#flow-files) or a trace, except for `improve` and `what_if`. There, `flow` holds the flow file, and `job` and the list `skip` need complete names. `time` is a number from 10 to 200, and `at_once` and `no_failures` are true or false. Results contain `structuredContent` and the same data as JSON text.
+
+The optional list `made` holds changes that are already chosen, to one or more jobs. Each entry has a `job` and the same fields as a change in `what_if`:
+
+```json
+{
+  "flow": {},
+  "made": [{"job": "build", "at_once": true}],
+  "job": "Test on windows-latest",
+  "no_failures": true
+}
+```
+
+Put the content of the flow file in `flow`. In both tools, `before` includes the changes in `made`. `what_if` then tests one more change, and `improve` looks for the best next one. To add changes one after another, put the `change` of a result in `made` and call `improve` again. Changes to the same job combine. A new `time` replaces the earlier one and always counts from the recorded time, so 50 and then 80 gives 80%. To go back to the recorded time, leave the earlier `time` out of `made`. A change that `made` already has is refused.
 
 The limits are 131,072 bytes per input line and 32 tasks. `simulate`, `explain` and `replay` accept up to 256 events, and `simulate` returns up to 48,000 bytes of trace.
 
