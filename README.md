@@ -6,7 +6,23 @@ Dromograph shows why a GitHub Actions run took so long, how often the workflow p
 
 ## Install
 
-You need macOS 15 or later on Apple Silicon, Xcode Command Line Tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). From a copy of this repository:
+You need macOS 15 or later on Apple Silicon. Download the program, check it and copy it to `~/.local/bin`:
+
+```sh
+cd "$(mktemp -d)"
+curl -fsSLO https://github.com/theoklitosBam7/dromograph/releases/latest/download/dromograph-macos-arm64.tar.gz
+curl -fsSLO https://github.com/theoklitosBam7/dromograph/releases/latest/download/dromograph-macos-arm64.tar.gz.sha256
+shasum -a 256 -c dromograph-macos-arm64.tar.gz.sha256 && tar -xzf dromograph-macos-arm64.tar.gz
+mkdir -p ~/.local/bin && mv dromograph ~/.local/bin/
+```
+
+If your shell then does not find `dromograph`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new terminal. To update, do the same steps again. To uninstall, delete the program.
+
+macOS can block a copy that you download with a browser, because the program has no Apple Developer signature.
+
+### Build it yourself
+
+You also need Xcode Command Line Tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). From a copy of this repository:
 
 ```sh
 ./install.sh
@@ -14,7 +30,7 @@ You need macOS 15 or later on Apple Silicon, Xcode Command Line Tools and [Blood
 
 This builds one program and copies it to `~/.local/bin/dromograph`. If your shell does not look there, the script prints the line to add to `~/.zshrc`. To use another directory, run `./install.sh DIRECTORY`.
 
-The first build needs internet access, to fetch Blood's packages. The installed program then works in any directory, without the repository or Blood. Run the script again to update, and delete the program to uninstall it.
+The first build needs internet access, to fetch Blood's packages. The installed program then works in any directory, without the repository or Blood. Run the script again to update.
 
 ## See an example
 
@@ -138,6 +154,7 @@ dromograph what-if example build runner=at-once format=markdown | pbcopy
 
 - [Reference](docs/reference.md): all commands and keys, import rules, flow files, saved traces and the MCP server
 - [Development](docs/development.md): the source files, the checks and what the tests cover
+- [Releasing](docs/releasing.md): how to publish a new version
 
 Dromograph is also a showcase for Blood. Its name comes from an instrument that records blood circulation.
 

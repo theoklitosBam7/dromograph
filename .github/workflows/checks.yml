@@ -1,7 +1,11 @@
 name: Checks
 
 on:
+  # For release.yml, which also needs the packed program.
+  workflow_call:
   push:
+    # Any branch, but no tags, because release.yml runs these checks for them.
+    branches: ["**"]
     # README.md is not here, because the smoke tests compare its example with the program.
     paths-ignore:
       - docs/**
@@ -69,3 +73,26 @@ jobs:
 
       - name: Smoke tests
         run: python3 tests/smoke.py
+
+      # The program contains Blood code, so its licences go with it.
+      - name: Pack the program
+        if: github.ref_type == 'tag'
+        run: |
+          if [ "$(./dromograph version)" != "dromograph ${GITHUB_REF_NAME#v}" ]; then
+            echo "The version in src/main.blood does not match $GITHUB_REF_NAME." >&2
+            exit 1
+          fi
+          mkdir -p release/licenses/blood
+          cp dromograph LICENSE release/
+          cp "$RUNNER_TEMP/blood/LICENSE" "$RUNNER_TEMP/blood/THIRD-PARTY-NOTICES.md" "$RUNNER_TEMP/blood/UNICODE-LICENSE.txt" release/licenses/blood/
+          tar -czf dromograph-macos-arm64.tar.gz -C release dromograph LICENSE licenses
+          shasum -a 256 dromograph-macos-arm64.tar.gz > dromograph-macos-arm64.tar.gz.sha256
+
+      - name: Keep the program for the release
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dromograph-macos-arm64
+          path: dromograph-macos-arm64.tar.gz*
+          if-no-files-found: error
+          retention-days: 7
