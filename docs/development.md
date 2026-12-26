@@ -1,6 +1,6 @@
 # Developing Dromograph
 
-[`AGENTS.md`](../AGENTS.md) has the rules for changes. The [reference](reference.md) describes the behavior that these files implement.
+[`AGENTS.md`](../AGENTS.md) has the rules for changes. [Changing the viewers](viewers.md) has more for the window and the terminal viewer. The [reference](reference.md) describes the behavior that these files implement.
 
 ## How it is built
 
