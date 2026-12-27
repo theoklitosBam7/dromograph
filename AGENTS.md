@@ -8,7 +8,7 @@ Everything is **simulated**: a workflow never runs a command, an agent or a netw
 
 The `.blood` files named below are in `src/`. Keep that folder flat, with each `*_tests.blood` file beside the source it tests.
 
-Load the `blood` skill before editing `.blood` files. It describes 0.0.23, the version that this project pins. Its text can be newer than the release, so confirm signatures with `blood map --sig 'NAME.*'` and topics with `blood guide`.
+Load the `blood` skill before editing `.blood` files. It describes 0.0.25, the version that this project pins. Its text can be newer than the release, so confirm signatures with `blood map --sig 'NAME.*'` and topics with `blood guide`.
 
 Every command warns that it ignores `.blood/` as a store, which is harmless. That directory holds the user's own traces and notes, so leave it in place.
 

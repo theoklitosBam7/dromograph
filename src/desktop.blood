@@ -16,7 +16,7 @@ priv const WAVE: f32 = 40.0
 priv const RAIL: f32 = 316.0
 priv const MARGIN: f32 = 24.0
 priv const CARD: f32 = 380.0
-priv const TIP_FADE: ui.motion.Spring = ui.motion.Spring { duration: 1.4, bounce: 0.0 }
+priv const TIP_FADE: motion.Spring = motion.Spring { duration: 1.4, bounce: 0.0 }
 // The window has no title bar of its own, so leave room for its buttons.
 priv const TOP: f32 = 40.0
 priv const LANE_MIN: f32 = 20.0
@@ -153,7 +153,7 @@ priv fn draw_names(s: Viewer, mut v: ui.View<Nav>, p: Plot) {
 priv fn draw_paper(s: Viewer, mut v: ui.View<Nav>, width: f32, height: f32) {
     let p = plot_for(s, width, height)
     let r = s.readings[s.selected]
-    let head = p.x(v.spring("stylus", now_tick(s).to_f32(), ui.motion.SWIFT))
+    let head = p.x(v.spring("stylus", now_tick(s).to_f32(), motion.SWIFT))
     v.stack("paper", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
         let bottom = p.lanes + p.row * (p.last - p.first).to_f32()
         let step = ruling(p.scale, r.trace.flow.source.is_some())

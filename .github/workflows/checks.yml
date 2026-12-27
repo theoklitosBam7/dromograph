@@ -46,8 +46,8 @@ jobs:
       - name: Install Blood
         # The version is also in package.blood. The hash is from SHA256SUMS.txt of the release.
         env:
-          VERSION: 0.0.23
-          SHA256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+          VERSION: 0.0.25
+          SHA256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
         run: |
           archive="$RUNNER_TEMP/blood.tar.gz"
           curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-macos-arm64.tar.gz"

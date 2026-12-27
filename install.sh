@@ -20,7 +20,7 @@ esac
 [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ] || stop "Dromograph needs macOS 15 or later"
 xcode-select -p >/dev/null 2>&1 || stop "first install the Xcode Command Line Tools: xcode-select --install"
 blood=$(command -v blood || echo "$HOME/.blood/bin/blood")
-[ -x "$blood" ] || stop "first install Blood 0.0.23: https://github.com/anomalyco/blood/releases/tag/v0.0.23"
+[ -x "$blood" ] || stop "first install Blood 0.0.25: https://github.com/anomalyco/blood/releases/tag/v0.0.25"
 
 # Find the full path before leaving the current directory.
 target=${1:-"$HOME/.local/bin"}

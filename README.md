@@ -32,7 +32,7 @@ macOS can block a copy that you download with a browser, because the program has
 
 ### Build it yourself
 
-You also need Xcode Command Line Tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). From a copy of this repository:
+You also need Xcode Command Line Tools and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). From a copy of this repository:
 
 ```sh
 ./install.sh
@@ -158,7 +158,7 @@ dromograph what-if example build runner=at-once format=markdown | pbcopy
 
 - A pass rate is an estimate from past runs. It assumes that failures are independent, but a real outage can fail many jobs together.
 - If a job failed in the run you chose and has no recorded attempt to repeat, it passes in the simulation. A warning names it.
-- Dromograph is experimental. It is written in [Blood](https://github.com/anomalyco/blood/tree/v0.0.23), which is pre-alpha and has known ownership gaps and unaudited cryptography. Use it only with repositories and files that you trust.
+- Dromograph is experimental. It is written in [Blood](https://github.com/anomalyco/blood/tree/v0.0.25), which is pre-alpha and has known ownership gaps and unaudited cryptography. Use it only with repositories and files that you trust.
 
 ## More
 
