@@ -143,3 +143,54 @@ test "the summary names the reason and the limits of the flow" {
     f.budget = 0
     assert first_fix(f) == "Fix first: the budget runs out in all failing tries"
 }
+
+test "direct survey matches event study for every blame field" {
+    provide { std.tasks.Tasks.Deterministic } {
+        for seed in 0..8 {
+            let f = if seed % 2 == 0 { varied(seed) } else { recorded(seed) }
+            // Put dependencies out of file order to check tie-breaking on the deciding chain.
+            if f.tasks[1].deps.len() == 2 { f.tasks[1].deps = [f.tasks[1].deps[1].clone(), f.tasks[1].deps[0].clone()] }
+            let version = if seed == 0 { 1 } else { VERSION }
+            let (_, fast) = survey(f, version)
+            let p = linked(f, version)
+            let deps = dependencies(f)
+            let floor = longest_path(f)
+            let ref_sum = Focus { tasks: Vec.filled<Blame>(f.tasks.len(), Blame { failed: 0, no_runner: 0, timed_out: 0, decided: 0, held: 0, waited: 0 }), passed: 0, time: 0, over_budget: 0, cancelled: 0 }
+            let t = Trace { version, flow: f.clone(), events: [] }
+            for try_seed in 0..TRIES {
+                let r = run_try(p, try_seed, f.workers, f.capacity, true)
+                t.events = move r.events
+                let s = study_with(t, deps, floor)
+                if s.passed {
+                    ref_sum.passed += 1
+                    ref_sum.time += s.finish
+                    let seen: Vec<u64> = []
+                    for i in s.chain {
+                        let one = s.spans[i]
+                        ref_sum.tasks[one.task].held += one.end - one.start
+                        ref_sum.tasks[one.task].waited += one.launch - one.start
+                        if !seen.contains(one.task) { seen.push(one.task); ref_sum.tasks[one.task].decided += 1 }
+                    }
+                } else {
+                    let found = false
+                    for one in s.spans {
+                        if !(one.ending is .Failed | .TimedOut) || one.attempt <= f.tasks[one.task].retries { continue }
+                        found = true
+                        ref_sum.tasks[one.task].failed += 1
+                        if one.ending is .TimedOut { ref_sum.tasks[one.task].timed_out += 1 }
+                        else if one.launch == one.end { ref_sum.tasks[one.task].no_runner += 1 }
+                    }
+                    if !found {
+                        if t.events.any({ e => e.state == "budget" }) { ref_sum.over_budget += 1 } else { ref_sum.cancelled += 1 }
+                    }
+                }
+            }
+            assert fast.passed == ref_sum.passed && fast.time == ref_sum.time && fast.over_budget == ref_sum.over_budget && fast.cancelled == ref_sum.cancelled
+            for i in 0..f.tasks.len() {
+                let a = fast.tasks[i]
+                let b = ref_sum.tasks[i]
+                assert a.failed == b.failed && a.no_runner == b.no_runner && a.timed_out == b.timed_out && a.decided == b.decided && a.held == b.held && a.waited == b.waited
+            }
+        }
+    }
+}

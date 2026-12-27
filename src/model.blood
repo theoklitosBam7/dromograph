@@ -65,10 +65,23 @@ pub fn index_of(f: Flow, id: str) -> u64 {
 
 /// Each task's dependencies as positions in `f.tasks`.
 pub fn dependencies(f: Flow) -> Vec<Vec<u64>> {
-    let all: Vec<Vec<u64>> = []
+    let n = f.tasks.len()
+    let all = Vec.with_capacity<Vec<u64>>(n)
+    if n <= 8 {
+        for j in f.tasks {
+            let own = Vec.with_capacity<u64>(j.deps.len())
+            for d in j.deps { own.push(index_of(f, d)) }
+            all.push(move own)
+        }
+        return move all
+    }
+    let ids = Map.with_capacity<str, u64>(n)
+    for i in 0..n {
+        if !ids.contains_str(f.tasks[i].id) { ids.insert(f.tasks[i].id.clone(), i) }
+    }
     for j in f.tasks {
-        let own: Vec<u64> = []
-        for d in j.deps { own.push(index_of(f, d)) }
+        let own = Vec.with_capacity<u64>(j.deps.len())
+        for d in j.deps { own.push(ids.lookup_str(d) ?? n) }
         all.push(move own)
     }
     move all
@@ -87,9 +100,15 @@ pub fn validate(f: Flow) -> str {
     let n = f.tasks.len()
     if n > 128 { return "more than 128 tasks" }
     if n == 0 || f.workers == 0 || f.capacity == 0 { return "invalid limits" }
+    let ids = Map.with_capacity<str, u64>(n)
+    for i in 0..n {
+        if !ids.contains_str(f.tasks[i].id) { ids.insert(f.tasks[i].id.clone(), i) }
+    }
+    let indeg = Vec.filled<u64>(n, 0)
+    let users = Vec.filled<Vec<u64>>(n, [])
     for i in 0..n {
         let j = f.tasks[i]
-        if j.id.is_empty() || j.id.len() > ID_MAX || index_of(f, j.id) != i { return "invalid or duplicate id" }
+        if j.id.is_empty() || j.id.len() > ID_MAX || (ids.lookup_str(j.id) ?? n) != i { return "invalid or duplicate id" }
         for c in j.id.chars() {
             if c < 32 || c > 126 { return "unsafe id" }
         }
@@ -99,26 +118,36 @@ pub fn validate(f: Flow) -> str {
         for past in j.history {
             if past.wait > TICKS_MAX || past.run > TICKS_MAX || past.run == 0 && (past.passed || past.wait == 0) { return "invalid recorded attempt" }
         }
-        let seen: Vec<str> = []
+        let seen_lo: u64 = 0
+        let seen_hi: u64 = 0
         for d in j.deps {
-            if index_of(f, d) == n { return "undefined dependency" }
-            if seen.contains(d) { return "duplicate dependency" }
-            seen.push(d.clone())
-        }
-    }
-    let done: Vec<str> = []
-    while done.len() < n {
-        let before = done.len()
-        for j in f.tasks {
-            if done.contains(j.id) { continue }
-            let ready = true
-            for d in j.deps {
-                if !done.contains(d) { ready = false }
+            let at = ids.lookup_str(d) ?? n
+            if at == n { return "undefined dependency" }
+            if at < 64 {
+                let bit = 1 << at
+                if (seen_lo & bit) != 0 { return "duplicate dependency" }
+                seen_lo = seen_lo | bit
+            } else {
+                let bit = 1 << (at - 64)
+                if (seen_hi & bit) != 0 { return "duplicate dependency" }
+                seen_hi = seen_hi | bit
             }
-            if ready { done.push(j.id.clone()) }
+            users[at].push(i)
         }
-        if before == done.len() { return "cycle" }
+        indeg[i] = j.deps.len()
     }
+    let queue = Vec.with_capacity<u64>(n)
+    for i in 0..n { if indeg[i] == 0 { queue.push(i) } }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for u in users[cur] {
+            indeg[u] -= 1
+            if indeg[u] == 0 { queue.push(u) }
+        }
+    }
+    if queue.len() < n { return "cycle" }
     ""
 }
 

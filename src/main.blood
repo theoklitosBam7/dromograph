@@ -276,10 +276,10 @@ priv fn report(kind: str, t: Trace, file: str) -> u8 needs { std.sys.Stdio, std.
     }
     if kind == "tries" {
         let began = std.sys.Clock.now()
-        let map = atlas(t.flow, t.version)
+        let (map, current) = atlas_with_current(t.flow, t.version)
         let took = std.sys.Clock.now() - began
         print_title(t, file)?
-        std.sys.Stdio.write_out(tries_report(t, map, tries(t.flow, t.version)))?
+        std.sys.Stdio.write_out(tries_report(t, map, current))?
         std.sys.Stdio.eprintln("Simulated in ${took / 1000000} ms of real time")
         return 0
     }

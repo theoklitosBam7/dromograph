@@ -309,3 +309,42 @@ test "a source names the run and cannot control a terminal" {
     f.source = .None
     assert title(f, "flow.json") == "flow.json" && origin(f) == ""
 }
+
+test "fast try and single-task override match full simulation across both bitset halves" {
+    let tasks: Vec<Job> = []
+    for i in 0..72 {
+        let deps: Vec<str> = if i == 0 { [] }
+            else if i == 66 { ["t0", "t64"] }
+            else if i % 4 == 0 { ["t${i - 4}"] }
+            else if i > 4 { ["t${i - 1}"] }
+            else { [] }
+        let hist: Vec<Recorded> = if i % 5 == 0 {
+            [Recorded { wait: 2, run: 3, passed: true }, Recorded { wait: 4, run: 0, passed: false }, Recorded { wait: 1, run: 5, passed: false }]
+        } else { [] }
+        tasks.push(Job { id: "t$i", deps: move deps, ticks: 2 + i % 4, units: 1 + i % 2, cost: 1 + i % 3,
+            timeout: 4, retries: i % 2, fail_pct: if i % 3 == 0 { 25 } else { 0 }, history: move hist })
+    }
+    let f = Flow { seed: 0, workers: 4, capacity: 6, budget: 120, cancel: 0, tasks: move tasks }
+    let p = linked(f, VERSION)
+    let scratch = Scratch.new(p.meta.len())
+    let cache = SeedPlans.empty(p.meta.len())
+    for seed in 0..16 {
+        cache.reset(p.meta.len())
+        let full = run_try(p, seed, f.workers, f.capacity, false)
+        let fast = run_try_fast(p, seed, f.workers, f.capacity, mut scratch, mut cache, true)
+        let fast2 = run_try_fast(p, seed, f.workers, f.capacity, mut scratch, mut cache, true)
+        assert fast.tick == full.tick && fast.spent == full.spent && fast.passed == full.passed &&
+            fast.most_active == full.most_active && fast.most_units == full.most_units
+        assert fast2.tick == full.tick && fast2.spent == full.spent && fast2.passed == full.passed
+
+        let base = baseline_try(p, seed, mut scratch)
+        // Override task 66 (in the high bitset half) by dropping one dep and removing failures.
+        let edited = changed_job(f.tasks[66], Edit { task: 66, time: 50, no_failures: true, skipped: ["t64"] })
+        let ov = Override { task: 66, meta: meta_of_job(edited), job: edited.clone(), skip_deps: with(NOBODY, 64), skip_count: 1 }
+        let got = run_override(p, ov, seed, base.plans, mut scratch)
+        let f2 = f.clone()
+        f2.tasks[66] = move edited
+        let want = run_try(linked(f2, VERSION), seed, f2.workers, f2.capacity, false)
+        assert got.passed == (want.passed == f2.tasks.len()) && got.finish == want.tick && got.spent == want.spent
+    }
+}

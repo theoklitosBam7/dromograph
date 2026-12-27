@@ -3,15 +3,36 @@ namespace dromograph
 @derive(Copy)
 priv enum Phase { Waiting, Queued, Running, Passed, Failed }
 
-// `due` is the tick at which the phase ends. A queued attempt has a worker and waits
-// for its runner. `left` counts the needs that have not passed yet, and `blocked` says
-// that one of them failed for good.
+// 16-byte hot task state. `due` lives in a separate `Vec<u64>` so tick scans only
+// touch 8 bytes per live task. `run` is 0 when no runner ever took the attempt.
 @derive(Copy)
-priv struct Slot { phase: Phase, attempt: u64, due: u64, plan: Plan, fails: bool, left: u64, blocked: bool }
+priv struct Slot { run: u64, attempt: u16, left: u16, phase: Phase, fails: bool, blocked: bool }
 
 /// What one attempt will do: wait for a runner, run, and fail if its draw is below `pct`.
 @derive(Copy)
 pub struct Plan { wait: u64, run: u64, pct: u64 }
+
+/// Compact hot task fields copied out of `Job` once per flow.
+@derive(Copy)
+pub struct Meta { ticks: u64, units: u64, cost: u64, timeout: u64, retries: u64, fail_pct: u64, has_history: bool }
+
+/// Cached outcome of attempt 1 for one task on one seed.
+@derive(Copy)
+pub struct FirstPlan { wait: u64, run: u64, fails: bool }
+
+/// Per-seed attempt-1 cache shared across pool sizes in `atlas` and edits in `improve`.
+pub struct SeedPlans { cached: Members, plans: Vec<FirstPlan> }
+
+pub fn SeedPlans.empty(n: u64) -> SeedPlans {
+    SeedPlans { cached: NOBODY, plans: Vec.filled<FirstPlan>(n, FirstPlan { wait: 0, run: 0, fails: false }) }
+}
+
+pub fn SeedPlans.reset(mut c: SeedPlans, n: u64) {
+    c.cached = NOBODY
+    if c.plans.len() < n {
+        c.plans = Vec.filled<FirstPlan>(n, FirstPlan { wait: 0, run: 0, fails: false })
+    }
+}
 
 /// The failure draw of an attempt, from 0 to 99. Version 1 only shifts one shared
 /// value, so its failures are correlated. It stays so that saved traces replay.
@@ -25,6 +46,18 @@ priv fn draw(seed: u64, id: str, attempt: u64) -> u64 {
     std.hash.xxh64(key, seed)
 }
 
+@inline(always)
+priv fn draw_linked(p: Linked, seed: u64, i: u64, attempt: u64) -> u64 {
+    if attempt == 1 { return std.hash.xxh64(p.keys1[i], seed) }
+    std.hash.xxh64(p.keys_more[i][attempt - 2], seed)
+}
+
+@inline(always)
+priv fn sample_linked(p: Linked, seed: u64, i: u64, attempt: u64) -> u64 {
+    if p.version == 1 { return (seed % 100 + 7 * i + 41 * (attempt - 1)) % 100 }
+    draw_linked(p, seed, i, attempt) % 100
+}
+
 pub fn plan(j: Job, seed: u64, attempt: u64) -> Plan {
     if j.history.is_empty() { return Plan { wait: 0, run: j.ticks, pct: j.fail_pct } }
     let past = j.history[draw(seed, j.id, attempt) % j.history.len()]
@@ -32,26 +65,42 @@ pub fn plan(j: Job, seed: u64, attempt: u64) -> Plan {
     Plan { wait: past.wait, run: past.run, pct: if past.passed { 0 } else { 100 } }
 }
 
-// Positions of tasks, one bit each, so that a scan in file order visits only members.
-// `validate` allows at most 128 tasks.
+@inline(always)
+priv fn compute_attempt(p: Linked, j: Job, m: Meta, seed: u64, i: u64, attempt: u64) -> FirstPlan {
+    if !m.has_history {
+        let fails = m.fail_pct == 100 || m.fail_pct > 0 && sample_linked(p, seed, i, attempt) < m.fail_pct
+        return FirstPlan { wait: 0, run: m.ticks, fails }
+    }
+    let past = j.history[draw_linked(p, seed, i, attempt) % j.history.len()]
+    FirstPlan { wait: past.wait, run: past.run, fails: !past.passed }
+}
+
+/// Positions of tasks, one bit each, so that a scan in file order visits only members.
+/// `validate` allows at most 128 tasks.
 @derive(Copy)
-priv struct Members { low: u64, high: u64 }
+pub struct Members { low: u64, high: u64 }
 
-priv const NO_TASK: u64 = 128
+pub const NO_TASK: u64 = 128
+pub const NOBODY: Members = Members { low: 0, high: 0 }
 
-@inline
-priv fn with(s: Members, i: u64) -> Members {
+@inline(always)
+pub fn with(s: Members, i: u64) -> Members {
     if i < 64 { Members { low: s.low | 1 << i, high: s.high } } else { Members { low: s.low, high: s.high | 1 << (i - 64) } }
 }
 
-@inline
-priv fn without(s: Members, i: u64) -> Members {
-    let one = with(Members { low: 0, high: 0 }, i)
-    Members { low: s.low & (one.low ^ std.u64.MAX), high: s.high & (one.high ^ std.u64.MAX) }
+@inline(always)
+pub fn without(s: Members, i: u64) -> Members {
+    if i < 64 { Members { low: s.low & ((1 << i) ^ std.u64.MAX), high: s.high } }
+    else { Members { low: s.low, high: s.high & ((1 << (i - 64)) ^ std.u64.MAX) } }
+}
+
+@inline(always)
+pub fn has(s: Members, i: u64) -> bool {
+    if i < 64 { (s.low & (1 << i)) != 0 } else { (s.high & (1 << (i - 64))) != 0 }
 }
 
 // The first member at `from` or later, or `NO_TASK`.
-@inline
+@inline(always)
 priv fn next_member(s: Members, from: u64) -> u64 {
     if from < 64 {
         let rest = s.low >> from
@@ -65,64 +114,288 @@ priv fn next_member(s: Members, from: u64) -> u64 {
     NO_TASK
 }
 
-/// A flow with its tasks linked, to share between many tries. `needs` counts the
-/// dependencies of each task, and `users` lists the tasks that depend on it.
-pub struct Linked { flow: Flow, version: u64, needs: Vec<u64>, users: Vec<Vec<u64>> }
+/// A flow with its tasks linked and keys prebuilt, to share between many tries.
+/// `needs` counts the dependencies of each task, and `users` lists the tasks that depend on it.
+/// `unbounded` is true when workers and capacity can run every task at once without contention.
+pub struct Linked {
+    flow: Flow, version: u64
+    deps: Vec<Vec<u64>>, needs: Vec<u64>, users: Vec<Vec<u64>>
+    meta: Vec<Meta>, keys1: Vec<str>, keys_more: Vec<Vec<str>>
+    initial_ready: Members, max_cost: u64, unbounded: bool
+}
+
+pub fn meta_of_job(j: Job) -> Meta {
+    Meta { ticks: j.ticks, units: j.units, cost: j.cost, timeout: j.timeout, retries: j.retries, fail_pct: j.fail_pct, has_history: !j.history.is_empty() }
+}
 
 pub fn linked(f: Flow, version: u64) -> Linked {
-    let needs: Vec<u64> = []
-    let users = Vec.filled<Vec<u64>>(f.tasks.len(), [])
+    let n = f.tasks.len()
+    let needs = Vec.with_capacity<u64>(n)
+    let users = Vec.filled<Vec<u64>>(n, [])
+    let meta = Vec.with_capacity<Meta>(n)
+    let keys1 = Vec.with_capacity<str>(n)
+    let keys_more = Vec.with_capacity<Vec<str>>(n)
     let deps = dependencies(f)
-    for i in 0..deps.len() {
-        needs.push(deps[i].len())
+    let initial_ready = NOBODY
+    let max_cost: u64 = 0
+    let unbounded = f.workers >= n
+    let total_units: u64 = 0
+    for i in 0..n {
+        let j = f.tasks[i]
+        let deg = deps[i].len()
+        needs.push(deg)
+        if deg == 0 { initial_ready = with(initial_ready, i) }
         for d in deps[i] { users[d].push(i) }
+        meta.push(meta_of_job(j))
+        if j.cost > max_cost { max_cost = j.cost }
+        if unbounded {
+            if j.units > f.capacity - total_units { unbounded = false } else { total_units += j.units }
+        }
+        keys1.push("${j.id}#1")
+        let more: Vec<str> = []
+        if j.retries > 0 {
+            more = Vec.with_capacity<str>(j.retries)
+            for attempt in 2..=j.retries + 1 { more.push("${j.id}#$attempt") }
+        }
+        keys_more.push(move more)
     }
-    Linked { flow: f.clone(), version, needs: move needs, users: move users }
+    Linked { flow: f.clone(), version, deps: move deps, needs: move needs, users: move users,
+        meta: move meta, keys1: move keys1, keys_more: move keys_more, initial_ready, max_cost, unbounded }
+}
+
+/// One attempt recorded during a direct `survey` pass, without allocating `Event` strings.
+@derive(Copy)
+pub struct AttemptSpan { task: u16, start: u64, launch: u64, end: u64, after: u32 }
+
+priv const NO_SPAN: u32 = 4294967295
+
+/// Reusable scratch buffers kept per worker across many tries.
+pub struct Scratch {
+    slots: Vec<Slot>
+    dues: Vec<u64>
+    steps: Vec<AttemptSpan>
+    latest: Vec<u32>
+    parent: Vec<u16>
+}
+
+pub fn Scratch.slots_only(n: u64) -> Scratch {
+    Scratch { slots: Vec.with_capacity<Slot>(n), dues: Vec.filled<u64>(n, 0), steps: [], latest: [], parent: [] }
+}
+
+pub fn Scratch.new(n: u64) -> Scratch {
+    Scratch {
+        slots: Vec.with_capacity<Slot>(n),
+        dues: Vec.filled<u64>(n, 0),
+        steps: Vec.with_capacity<AttemptSpan>(n),
+        latest: Vec.with_capacity<u32>(n),
+        parent: Vec.with_capacity<u16>(n)
+    }
+}
+
+/// Single-task override on top of an existing `Linked`, avoiding a full `Flow` clone.
+pub struct Override { task: u64, job: Job, meta: Meta, skip_deps: Members, skip_count: u64 }
+
+/// Summary of one try returned by fast paths that do not keep events.
+@derive(Copy)
+pub struct RunResult { tick: u64, spent: u64, passed: u64, most_active: u64, most_units: u64 }
+
+/// Baseline data captured for one seed in `improve`, to skip unchanged tries and reuse attempt-1 draws.
+pub struct SeedBase {
+    result: Try
+    ran_over_1: Members
+    waited: Members
+    no_runner: Members
+    failed_run: Members
+    timed_out: Members
+    budget_hit: bool
+    pass_tick: Vec<u64>
+    uncontended_chain: Option<Members>
+    plans: SeedPlans
 }
 
 /// The state of one try and, after `run_try`, its result. `passed` counts tasks, and
 /// `most_active` and `most_units` are the peaks. `events` stays empty unless `keep` is
-/// set. `ready` has the waiting tasks that can start or are blocked, and `live` those
-/// with a worker.
+/// set. `ending` holds tasks whose next event at `due` is `finish` (`Running`, plus
+/// `Queued` with `run == 0`), and `queued` holds `Queued` tasks with `run > 0`.
 pub struct Run {
     tick: u64, active: u64, units: u64, spent: u64, passed: u64
     most_active: u64, most_units: u64
     keep: bool, events: Vec<Event>
-    priv slots: Vec<Slot>, priv ready: Members, priv live: Members
+    priv slots: Vec<Slot>, priv dues: Vec<u64>, priv ready: Members, priv blocked_ready: Members
+    priv ending: Members, priv queued: Members
 }
+
+// Mutable scheduler counters shared by the fast inline helpers.
+priv struct ClockState {
+    tick: u64, active: u64, units: u64, spent: u64, passed: u64
+    most_active: u64, most_units: u64
+    ready: Members, blocked_ready: Members, ending: Members, queued: Members
+}
+
+priv fn clock_start(p: Linked) -> ClockState {
+    ClockState { tick: 0, active: 0, units: 0, spent: 0, passed: 0, most_active: 0, most_units: 0,
+        ready: p.initial_ready, blocked_ready: NOBODY, ending: NOBODY, queued: NOBODY }
+}
+
+priv fn init_slots(mut slots: Vec<Slot>, mut dues: Vec<u64>, p: Linked) {
+    let n = p.meta.len()
+    let empty = Slot { run: 0, attempt: 0, left: 0, phase: .Waiting, fails: false, blocked: false }
+    if dues.len() < n { dues = Vec.filled<u64>(n, 0) }
+    if slots.len() < n {
+        slots.clear()
+        for i in 0..n { slots.push(Slot { left: p.needs[i].to_u16(), ..empty }) }
+    } else {
+        let dst = slots.items.slice_mut(0, n)
+        let needs = p.needs.view_of()
+        for i in 0..n { dst[i] = Slot { left: needs[i].to_u16(), ..empty } }
+    }
+}
+
+// Shared inline state-transition helpers used by all fast scheduler paths.
+
+@inline(always)
+priv fn mark_failed(mut st: ClockState, mut slots: [Slot], p: Linked, i: u64, skip_ov: bool, ov_task: u64) {
+    slots[i].phase = .Failed
+    for user in p.users[i] {
+        if skip_ov && user == ov_task { continue }
+        slots[user].blocked = true
+        if slots[user].phase is .Waiting {
+            st.ready = with(st.ready, user)
+            st.blocked_ready = with(st.blocked_ready, user)
+        }
+    }
+}
+
+@inline(always)
+priv fn finish_slot(mut st: ClockState, mut slots: [Slot], p: Linked, i: u64, m: Meta, skip_ov: bool, ov_task: u64) {
+    let s = slots[i]
+    st.active -= 1
+    st.units -= m.units
+    if s.run > m.timeout || s.fails {
+        if s.attempt.to_u64() > m.retries {
+            mark_failed(mut st, mut slots, p, i, skip_ov, ov_task)
+        } else {
+            slots[i].phase = .Waiting
+            st.ready = with(st.ready, i)
+        }
+        return
+    }
+    slots[i].phase = .Passed
+    st.passed += 1
+    for user in p.users[i] {
+        if skip_ov && user == ov_task { continue }
+        slots[user].left -= 1
+        if slots[user].left == 0 { st.ready = with(st.ready, user) }
+    }
+}
+
+@inline(always)
+priv fn commit_attempt(mut st: ClockState, mut slots: [Slot], mut dues: [u64], i: u64, m: Meta, fp: FirstPlan) -> u64 {
+    st.active += 1
+    st.units += m.units
+    st.spent += m.cost
+    if st.active > st.most_active { st.most_active = st.active }
+    if st.units > st.most_units { st.most_units = st.units }
+    let s = slots[i]
+    s.attempt += 1
+    s.run = fp.run
+    s.fails = fp.fails
+    let nd: u64 = if fp.wait > 0 {
+        s.phase = .Queued
+        if fp.run > 0 { st.queued = with(st.queued, i) } else { st.ending = with(st.ending, i) }
+        st.tick + fp.wait
+    } else {
+        s.phase = .Running
+        st.ending = with(st.ending, i)
+        st.tick + std.num.min(fp.run, m.timeout)
+    }
+    slots[i] = s
+    dues[i] = nd
+    nd
+}
+
+@inline(always)
+priv fn step_queued(mut st: ClockState, mut slots: [Slot], mut dues: [u64], metas: [Meta], has_high: bool, ov_task: u64, ov_timeout: u64, next: u64) -> u64 {
+    let best = next
+    if st.queued.low != 0 {
+        let w = st.queued.low
+        while w != 0 {
+            let i = w.trailing_zeros()
+            w = w & (w - 1)
+            let due = dues[i]
+            if due == st.tick {
+                let bit = 1 << i
+                st.queued.low = st.queued.low ^ bit
+                st.ending.low = st.ending.low | bit
+                slots[i].phase = .Running
+                let timeout = if i == ov_task { ov_timeout } else { metas[i].timeout }
+                let nd = st.tick + std.num.min(slots[i].run, timeout)
+                dues[i] = nd
+                if nd < best { best = nd }
+            } else if due < best { best = due }
+        }
+    }
+    if has_high && st.queued.high != 0 {
+        let w = st.queued.high
+        while w != 0 {
+            let b = w.trailing_zeros()
+            w = w & (w - 1)
+            let i = 64 + b
+            let due = dues[i]
+            if due == st.tick {
+                let bit = 1 << b
+                st.queued.high = st.queued.high ^ bit
+                st.ending.high = st.ending.high | bit
+                slots[i].phase = .Running
+                let timeout = if i == ov_task { ov_timeout } else { metas[i].timeout }
+                let nd = st.tick + std.num.min(slots[i].run, timeout)
+                dues[i] = nd
+                if nd < best { best = nd }
+            } else if due < best { best = due }
+        }
+    }
+    best
+}
+
+// Event-recording path (`simulate` and `run_try`).
 
 priv fn record(mut r: Run, i: u64, state: str) {
     if !r.keep { return }
-    r.events.push(Event { tick: r.tick, task: i, attempt: r.slots[i].attempt,
+    r.events.push(Event { tick: r.tick, task: i, attempt: r.slots[i].attempt.to_u64(),
         state: state.clone(), active: r.active, units: r.units, spent: r.spent })
 }
 
-// The runner starts the attempt.
-priv fn launch(mut r: Run, f: Flow, i: u64) {
+priv fn launch(mut r: Run, p: Linked, i: u64) -> u64 {
+    r.queued = without(r.queued, i)
+    r.ending = with(r.ending, i)
     r.slots[i].phase = .Running
-    r.slots[i].due = r.tick + std.num.min(r.slots[i].plan.run, f.tasks[i].timeout)
+    let due = r.tick + std.num.min(r.slots[i].run, p.meta[i].timeout)
+    r.dues[i] = due
     record(mut r, i, "start")
+    due
 }
 
-// The task failed for good, so the tasks that need it cannot start.
 priv fn give_up(mut r: Run, p: Linked, i: u64) {
     r.slots[i].phase = .Failed
     for user in p.users[i] {
         r.slots[user].blocked = true
-        if r.slots[user].phase is .Waiting { r.ready = with(r.ready, user) }
+        if r.slots[user].phase is .Waiting {
+            r.ready = with(r.ready, user)
+            r.blocked_ready = with(r.blocked_ready, user)
+        }
     }
 }
 
 priv fn finish(mut r: Run, p: Linked, i: u64) {
-    let j = p.flow.tasks[i]
+    let m = p.meta[i]
     let s = r.slots[i]
     r.active -= 1
-    r.units -= j.units
-    r.live = without(r.live, i)
-    let late = s.plan.run > j.timeout
+    r.units -= m.units
+    r.ending = without(r.ending, i)
+    let late = s.run > m.timeout
     if late || s.fails {
         record(mut r, i, if late { "timeout" } else { "failure" })
-        if s.attempt > j.retries { return give_up(mut r, p, i) }
+        if s.attempt.to_u64() > m.retries { return give_up(mut r, p, i) }
         r.slots[i].phase = .Waiting
         r.ready = with(r.ready, i)
         record(mut r, i, "retry")
@@ -137,23 +410,35 @@ priv fn finish(mut r: Run, p: Linked, i: u64) {
     record(mut r, i, "success")
 }
 
-priv fn begin_attempt(mut r: Run, p: Linked, seed: u64, i: u64) {
-    let j = p.flow.tasks[i]
+priv fn begin_attempt(mut r: Run, p: Linked, seed: u64, i: u64) -> u64 {
+    let m = p.meta[i]
     r.active += 1
-    r.units += j.units
-    r.spent += j.cost
-    r.most_active = std.num.max(r.most_active, r.active)
-    r.most_units = std.num.max(r.most_units, r.units)
+    r.units += m.units
+    r.spent += m.cost
+    if r.active > r.most_active { r.most_active = r.active }
+    if r.units > r.most_units { r.most_units = r.units }
     r.ready = without(r.ready, i)
-    r.live = with(r.live, i)
     let s = r.slots[i]
-    s.phase = .Queued
     s.attempt += 1
-    s.plan = plan(j, seed, s.attempt)
-    s.fails = s.plan.pct == 100 || s.plan.pct > 0 && sample(p.version, seed, i, j.id, s.attempt) < s.plan.pct
-    s.due = r.tick + s.plan.wait
+    let fp = compute_attempt(p, p.flow.tasks[i], m, seed, i, s.attempt.to_u64())
+    s.run = fp.run
+    s.fails = fp.fails
+    if fp.wait > 0 {
+        s.phase = .Queued
+        r.slots[i] = s
+        let due = r.tick + fp.wait
+        r.dues[i] = due
+        if fp.run > 0 { r.queued = with(r.queued, i) } else { r.ending = with(r.ending, i) }
+        record(mut r, i, "wait")
+        return due
+    }
+    s.phase = .Running
     r.slots[i] = s
-    if s.plan.wait > 0 { record(mut r, i, "wait") } else { launch(mut r, p.flow, i) }
+    let due = r.tick + std.num.min(fp.run, m.timeout)
+    r.dues[i] = due
+    r.ending = with(r.ending, i)
+    record(mut r, i, "start")
+    due
 }
 
 pub fn simulate(f: Flow, version: u64) -> Vec<Event> {
@@ -165,61 +450,586 @@ pub fn simulate(f: Flow, version: u64) -> Vec<Event> {
 /// in file order. The seed and the pool replace those of the flow.
 pub fn run_try(p: Linked, seed: u64, workers: u64, capacity: u64, keep: bool) -> Run {
     let f = p.flow
-    let nobody = Members { low: 0, high: 0 }
+    let n = p.meta.len()
     let r = Run { tick: 0, active: 0, units: 0, spent: 0, passed: 0, most_active: 0, most_units: 0, keep, events: [],
-        slots: Vec.with_capacity<Slot>(f.tasks.len()), ready: nobody, live: nobody }
-    for i in 0..f.tasks.len() {
-        r.slots.push(Slot { phase: .Waiting, attempt: 0, due: 0, plan: Plan { wait: 0, run: 0, pct: 0 }, fails: false, left: p.needs[i], blocked: false })
-        if p.needs[i] == 0 { r.ready = with(r.ready, i) }
-    }
+        slots: Vec.with_capacity<Slot>(n), dues: Vec.filled<u64>(n, 0), ready: p.initial_ready, blocked_ready: NOBODY, ending: NOBODY, queued: NOBODY }
+    init_slots(mut r.slots, mut r.dues, p)
     loop {
         if f.cancel > 0 && r.tick >= f.cancel {
-            for i in 0..f.tasks.len() {
+            for i in 0..n {
                 let phase = r.slots[i].phase
                 if phase is .Running | .Queued {
                     r.active -= 1
-                    r.units -= f.tasks[i].units
+                    r.units -= p.meta[i].units
                 } else if !(phase is .Waiting) { continue }
                 record(mut r, i, "cancelled")
             }
             break
         }
-        let i = next_member(r.live, 0)
-        while i < NO_TASK {
-            let s = r.slots[i]
-            // Without a runner, the attempt ends with its wait.
-            if s.due == r.tick && (s.phase is .Running || s.plan.run == 0) { finish(mut r, p, i) }
-            i = next_member(r.live, i + 1)
-        }
-        i = next_member(r.live, 0)
-        while i < NO_TASK {
-            if r.slots[i].phase is .Queued && r.slots[i].due == r.tick { launch(mut r, f, i) }
-            i = next_member(r.live, i + 1)
-        }
-        let changed = false
-        i = next_member(r.ready, 0)
-        while i < NO_TASK {
-            let j = f.tasks[i]
-            let blocked = r.slots[i].blocked
-            if blocked || j.cost > f.budget - r.spent {
-                r.ready = without(r.ready, i)
-                give_up(mut r, p, i)
-                record(mut r, i, if blocked { "blocked" } else { "budget" })
-                changed = true
-            } else if r.active < workers && j.units <= capacity - r.units {
-                begin_attempt(mut r, p, seed, i)
-            }
-            i = next_member(r.ready, i + 1)
-        }
-        if changed { continue }
-        if r.active == 0 { break }
         let next = if f.cancel > 0 { f.cancel } else { std.u64.MAX }
-        i = next_member(r.live, 0)
-        while i < NO_TASK {
-            next = std.num.min(next, r.slots[i].due)
-            i = next_member(r.live, i + 1)
+        let w = r.ending.low
+        while w != 0 {
+            let i = w.trailing_zeros()
+            w = w & (w - 1)
+            let due = r.dues[i]
+            if due == r.tick { finish(mut r, p, i) } else if due < next { next = due }
         }
+        w = r.ending.high
+        while w != 0 {
+            let i = 64 + w.trailing_zeros()
+            w = w & (w - 1)
+            let due = r.dues[i]
+            if due == r.tick { finish(mut r, p, i) } else if due < next { next = due }
+        }
+        if r.queued.low != 0 {
+            w = r.queued.low
+            while w != 0 {
+                let i = w.trailing_zeros()
+                w = w & (w - 1)
+                let due = r.dues[i]
+                if due == r.tick {
+                    let nd = launch(mut r, p, i)
+                    if nd < next { next = nd }
+                } else if due < next { next = due }
+            }
+        }
+        if r.queued.high != 0 {
+            w = r.queued.high
+            while w != 0 {
+                let i = 64 + w.trailing_zeros()
+                w = w & (w - 1)
+                let due = r.dues[i]
+                if due == r.tick {
+                    let nd = launch(mut r, p, i)
+                    if nd < next { next = nd }
+                } else if due < next { next = due }
+            }
+        }
+        loop {
+            let changed = false
+            let i = next_member(r.ready, 0)
+            while i < NO_TASK {
+                let m = p.meta[i]
+                let blocked = r.slots[i].blocked
+                if blocked || m.cost > f.budget - r.spent {
+                    r.ready = without(r.ready, i)
+                    r.blocked_ready = without(r.blocked_ready, i)
+                    give_up(mut r, p, i)
+                    record(mut r, i, if blocked { "blocked" } else { "budget" })
+                    changed = true
+                } else if r.active < workers && m.units <= capacity - r.units {
+                    let nd = begin_attempt(mut r, p, seed, i)
+                    if nd < next { next = nd }
+                } else if r.blocked_ready.low == 0 && r.blocked_ready.high == 0 && p.max_cost <= f.budget - r.spent && r.active == workers {
+                    break
+                }
+                i = next_member(r.ready, i + 1)
+            }
+            if !changed { break }
+        }
+        if r.active == 0 { break }
         r.tick = next
     }
     move r
+}
+
+@inline(always)
+priv fn cached_attempt(p: Linked, seed: u64, i: u64, m: Meta, att: u64, mut cache: SeedPlans, use_cache: bool) -> FirstPlan {
+    if use_cache && att == 1 {
+        if has(cache.cached, i) { return cache.plans[i] }
+        let fp = compute_attempt(p, p.flow.tasks[i], m, seed, i, 1)
+        cache.plans[i] = fp
+        cache.cached = with(cache.cached, i)
+        return fp
+    }
+    compute_attempt(p, p.flow.tasks[i], m, seed, i, att)
+}
+
+@inline(always)
+priv fn override_attempt(p: Linked, ov: Override, seed: u64, i: u64, m: Meta, att: u64, base_plans: SeedPlans) -> FirstPlan {
+    if i == ov.task { return compute_attempt(p, ov.job, ov.meta, seed, i, att) }
+    if att == 1 && has(base_plans.cached, i) { return base_plans.plans[i] }
+    compute_attempt(p, p.flow.tasks[i], m, seed, i, att)
+}
+
+/// Zero-allocation try without event recording, reusing `scratch` and optional attempt-1 `cache`.
+pub fn run_try_fast(p: Linked, seed: u64, workers: u64, capacity: u64, mut scratch: Scratch, mut cache: SeedPlans, use_cache: bool) -> RunResult {
+    let f = p.flow
+    let n = p.meta.len()
+    let has_high = n > 64
+    init_slots(mut scratch.slots, mut scratch.dues, p)
+    let slots = scratch.slots.items.slice_mut(0, n)
+    let dues = scratch.dues.items.slice_mut(0, n)
+    let metas = p.meta.view_of()
+    let st = clock_start(p)
+    loop {
+        if f.cancel > 0 && st.tick >= f.cancel { break }
+        let next = if f.cancel > 0 { f.cancel } else { std.u64.MAX }
+        let w = st.ending.low
+        while w != 0 {
+            let i = w.trailing_zeros()
+            w = w & (w - 1)
+            let due = dues[i]
+            if due == st.tick {
+                st.ending.low = st.ending.low ^ (1 << i)
+                finish_slot(mut st, mut slots, p, i, metas[i], false, NO_TASK)
+            } else if due < next { next = due }
+        }
+        if has_high && st.ending.high != 0 {
+            w = st.ending.high
+            while w != 0 {
+                let b = w.trailing_zeros()
+                w = w & (w - 1)
+                let i = 64 + b
+                let due = dues[i]
+                if due == st.tick {
+                    st.ending.high = st.ending.high ^ (1 << b)
+                    finish_slot(mut st, mut slots, p, i, metas[i], false, NO_TASK)
+                } else if due < next { next = due }
+            }
+        }
+        next = step_queued(mut st, mut slots, mut dues, metas, has_high, NO_TASK, 0, next)
+        loop {
+            let changed = false
+            let resume = NO_TASK
+            if st.blocked_ready.low == 0 && st.blocked_ready.high == 0 && p.max_cost <= f.budget - st.spent {
+                if st.active < workers {
+                    w = st.ready.low
+                    while w != 0 {
+                        let i = w.trailing_zeros()
+                        w = w & (w - 1)
+                        let m = metas[i]
+                        if m.units <= capacity - st.units {
+                            st.ready.low = st.ready.low ^ (1 << i)
+                            let fp = cached_attempt(p, seed, i, m, slots[i].attempt.to_u64() + 1, mut cache, use_cache)
+                            let nd = commit_attempt(mut st, mut slots, mut dues, i, m, fp)
+                            if nd < next { next = nd }
+                            if p.max_cost > f.budget - st.spent { resume = i + 1; break }
+                            if st.active == workers { break }
+                        }
+                    }
+                    if has_high && resume == NO_TASK && st.active < workers {
+                        w = st.ready.high
+                        while w != 0 {
+                            let b = w.trailing_zeros()
+                            w = w & (w - 1)
+                            let i = 64 + b
+                            let m = metas[i]
+                            if m.units <= capacity - st.units {
+                                st.ready.high = st.ready.high ^ (1 << b)
+                                let fp = cached_attempt(p, seed, i, m, slots[i].attempt.to_u64() + 1, mut cache, use_cache)
+                                let nd = commit_attempt(mut st, mut slots, mut dues, i, m, fp)
+                                if nd < next { next = nd }
+                                if p.max_cost > f.budget - st.spent { resume = i + 1; break }
+                                if st.active == workers { break }
+                            }
+                        }
+                    }
+                }
+            } else {
+                resume = 0
+            }
+            if resume < NO_TASK {
+                let i = next_member(st.ready, resume)
+                while i < NO_TASK {
+                    let m = metas[i]
+                    if slots[i].blocked || m.cost > f.budget - st.spent {
+                        st.ready = without(st.ready, i)
+                        st.blocked_ready = without(st.blocked_ready, i)
+                        mark_failed(mut st, mut slots, p, i, false, NO_TASK)
+                        changed = true
+                    } else if st.active < workers && m.units <= capacity - st.units {
+                        st.ready = without(st.ready, i)
+                        let fp = cached_attempt(p, seed, i, m, slots[i].attempt.to_u64() + 1, mut cache, use_cache)
+                        let nd = commit_attempt(mut st, mut slots, mut dues, i, m, fp)
+                        if nd < next { next = nd }
+                    }
+                    i = next_member(st.ready, i + 1)
+                }
+            }
+            if !changed { break }
+        }
+        if st.active == 0 { break }
+        st.tick = next
+    }
+    RunResult { tick: st.tick, spent: st.spent, passed: st.passed, most_active: st.most_active, most_units: st.most_units }
+}
+
+/// One try with a single-task `Override`, reusing `base_plans` for all unchanged tasks on attempt 1.
+pub fn run_override(p: Linked, ov: Override, seed: u64, base_plans: SeedPlans, mut scratch: Scratch) -> Try {
+    let f = p.flow
+    let n = p.meta.len()
+    let has_high = n > 64
+    let workers = f.workers
+    let capacity = f.capacity
+    init_slots(mut scratch.slots, mut scratch.dues, p)
+    let slots = scratch.slots.items.slice_mut(0, n)
+    let dues = scratch.dues.items.slice_mut(0, n)
+    let metas = p.meta.view_of()
+    let st = clock_start(p)
+    if ov.skip_count > 0 {
+        let deg = p.needs[ov.task] - ov.skip_count
+        slots[ov.task].left = deg.to_u16()
+        if deg == 0 { st.ready = with(st.ready, ov.task) }
+    }
+    loop {
+        if f.cancel > 0 && st.tick >= f.cancel { break }
+        let next = if f.cancel > 0 { f.cancel } else { std.u64.MAX }
+        let w = st.ending.low
+        while w != 0 {
+            let i = w.trailing_zeros()
+            w = w & (w - 1)
+            let due = dues[i]
+            if due == st.tick {
+                st.ending.low = st.ending.low ^ (1 << i)
+                let m = if i == ov.task { ov.meta } else { metas[i] }
+                finish_slot(mut st, mut slots, p, i, m, has(ov.skip_deps, i), ov.task)
+            } else if due < next { next = due }
+        }
+        if has_high && st.ending.high != 0 {
+            w = st.ending.high
+            while w != 0 {
+                let b = w.trailing_zeros()
+                w = w & (w - 1)
+                let i = 64 + b
+                let due = dues[i]
+                if due == st.tick {
+                    st.ending.high = st.ending.high ^ (1 << b)
+                    let m = if i == ov.task { ov.meta } else { metas[i] }
+                    finish_slot(mut st, mut slots, p, i, m, has(ov.skip_deps, i), ov.task)
+                } else if due < next { next = due }
+            }
+        }
+        next = step_queued(mut st, mut slots, mut dues, metas, has_high, ov.task, ov.meta.timeout, next)
+        loop {
+            let changed = false
+            let resume = NO_TASK
+            if st.blocked_ready.low == 0 && st.blocked_ready.high == 0 && p.max_cost <= f.budget - st.spent {
+                if st.active < workers {
+                    w = st.ready.low
+                    while w != 0 {
+                        let i = w.trailing_zeros()
+                        w = w & (w - 1)
+                        let m = if i == ov.task { ov.meta } else { metas[i] }
+                        if m.units <= capacity - st.units {
+                            st.ready.low = st.ready.low ^ (1 << i)
+                            let fp = override_attempt(p, ov, seed, i, m, slots[i].attempt.to_u64() + 1, base_plans)
+                            let nd = commit_attempt(mut st, mut slots, mut dues, i, m, fp)
+                            if nd < next { next = nd }
+                            if p.max_cost > f.budget - st.spent { resume = i + 1; break }
+                            if st.active == workers { break }
+                        }
+                    }
+                    if has_high && resume == NO_TASK && st.active < workers {
+                        w = st.ready.high
+                        while w != 0 {
+                            let b = w.trailing_zeros()
+                            w = w & (w - 1)
+                            let i = 64 + b
+                            let m = if i == ov.task { ov.meta } else { metas[i] }
+                            if m.units <= capacity - st.units {
+                                st.ready.high = st.ready.high ^ (1 << b)
+                                let fp = override_attempt(p, ov, seed, i, m, slots[i].attempt.to_u64() + 1, base_plans)
+                                let nd = commit_attempt(mut st, mut slots, mut dues, i, m, fp)
+                                if nd < next { next = nd }
+                                if p.max_cost > f.budget - st.spent { resume = i + 1; break }
+                                if st.active == workers { break }
+                            }
+                        }
+                    }
+                }
+            } else {
+                resume = 0
+            }
+            if resume < NO_TASK {
+                let i = next_member(st.ready, resume)
+                while i < NO_TASK {
+                    let m = if i == ov.task { ov.meta } else { metas[i] }
+                    if slots[i].blocked || m.cost > f.budget - st.spent {
+                        st.ready = without(st.ready, i)
+                        st.blocked_ready = without(st.blocked_ready, i)
+                        mark_failed(mut st, mut slots, p, i, has(ov.skip_deps, i), ov.task)
+                        changed = true
+                    } else if st.active < workers && m.units <= capacity - st.units {
+                        st.ready = without(st.ready, i)
+                        let fp = override_attempt(p, ov, seed, i, m, slots[i].attempt.to_u64() + 1, base_plans)
+                        let nd = commit_attempt(mut st, mut slots, mut dues, i, m, fp)
+                        if nd < next { next = nd }
+                    }
+                    i = next_member(st.ready, i + 1)
+                }
+            }
+            if !changed { break }
+        }
+        if st.active == 0 { break }
+        st.tick = next
+    }
+    Try { passed: st.passed == n, finish: st.tick, spent: st.spent }
+}
+
+/// Direct try for `survey`: accumulates `Focus` without allocating `Event`s or `Study`.
+pub fn survey_try(p: Linked, seed: u64, mut scratch: Scratch, mut sum: Focus) -> Try {
+    let f = p.flow
+    let n = p.meta.len()
+    let workers = f.workers
+    let capacity = f.capacity
+    init_slots(mut scratch.slots, mut scratch.dues, p)
+    scratch.steps.clear()
+    if scratch.latest.len() < n { scratch.latest = Vec.filled<u32>(n, NO_SPAN) }
+    else { for i in 0..n { scratch.latest[i] = NO_SPAN } }
+    let slots = scratch.slots.items.slice_mut(0, n)
+    let dues = scratch.dues.items.slice_mut(0, n)
+    let metas = p.meta.view_of()
+    let st = clock_start(p)
+    let last_end_tick: u64 = 0
+    let last_end_step: u32 = NO_SPAN
+    let any_failed = false
+    let budget_hit = false
+    loop {
+        if f.cancel > 0 && st.tick >= f.cancel { break }
+        let next = if f.cancel > 0 { f.cancel } else { std.u64.MAX }
+        for half in 0..2 {
+            let w = if half == 0 { st.ending.low } else { st.ending.high }
+            let base = half * 64
+            while w != 0 {
+                let i = base + w.trailing_zeros()
+                w = w & (w - 1)
+                let due = dues[i]
+                if due == st.tick {
+                    let m = metas[i]
+                    let s = slots[i]
+                    st.ending = without(st.ending, i)
+                    let open = scratch.latest[i]
+                    let at = open.to_u64()
+                    scratch.steps[at].end = st.tick
+                    if scratch.steps[at].launch > st.tick { scratch.steps[at].launch = st.tick }
+                    if scratch.steps[at].start < st.tick && (last_end_tick != st.tick || open > last_end_step || last_end_step == NO_SPAN) {
+                        last_end_tick = st.tick
+                        last_end_step = open
+                    }
+                    let late = s.run > m.timeout
+                    if (late || s.fails) && s.attempt.to_u64() > m.retries {
+                        any_failed = true
+                        sum.tasks[i].failed += 1
+                        if late { sum.tasks[i].timed_out += 1 }
+                        else if s.run == 0 { sum.tasks[i].no_runner += 1 }
+                    }
+                    finish_slot(mut st, mut slots, p, i, m, false, NO_TASK)
+                } else if due < next { next = due }
+            }
+        }
+        if st.queued.low != 0 || st.queued.high != 0 {
+            for half in 0..2 {
+                let w = if half == 0 { st.queued.low } else { st.queued.high }
+                let base = half * 64
+                while w != 0 {
+                    let i = base + w.trailing_zeros()
+                    w = w & (w - 1)
+                    let due = dues[i]
+                    if due == st.tick {
+                        st.queued = without(st.queued, i)
+                        st.ending = with(st.ending, i)
+                        slots[i].phase = .Running
+                        scratch.steps[scratch.latest[i].to_u64()].launch = st.tick
+                        let nd = st.tick + std.num.min(slots[i].run, metas[i].timeout)
+                        dues[i] = nd
+                        if nd < next { next = nd }
+                    } else if due < next { next = due }
+                }
+            }
+        }
+        loop {
+            let changed = false
+            let i = next_member(st.ready, 0)
+            while i < NO_TASK {
+                let m = metas[i]
+                let blocked = slots[i].blocked
+                if blocked || m.cost > f.budget - st.spent {
+                    if !blocked { budget_hit = true }
+                    st.ready = without(st.ready, i)
+                    st.blocked_ready = without(st.blocked_ready, i)
+                    mark_failed(mut st, mut slots, p, i, false, NO_TASK)
+                    changed = true
+                } else if st.active < workers && m.units <= capacity - st.units {
+                    let ready_tick: u64 = 0
+                    let after: u32 = NO_SPAN
+                    if scratch.latest[i] != NO_SPAN {
+                        let prev = scratch.latest[i]
+                        ready_tick = scratch.steps[prev.to_u64()].end
+                        after = prev
+                    } else {
+                        for d in p.deps[i] {
+                            let ds = scratch.latest[d]
+                            if ds != NO_SPAN {
+                                let de = scratch.steps[ds.to_u64()].end
+                                if after == NO_SPAN || de > ready_tick {
+                                    ready_tick = de
+                                    after = ds
+                                }
+                            }
+                        }
+                    }
+                    if st.tick > ready_tick && last_end_tick == st.tick && last_end_step != NO_SPAN {
+                        after = last_end_step
+                    }
+                    st.ready = without(st.ready, i)
+                    let fp = compute_attempt(p, p.flow.tasks[i], m, seed, i, slots[i].attempt.to_u64() + 1)
+                    let launch_tick: u64 = if fp.wait > 0 { std.u64.MAX } else { st.tick }
+                    let step_idx = scratch.steps.len().to_u32()
+                    scratch.latest[i] = step_idx
+                    scratch.steps.push(AttemptSpan { task: i.to_u16(), start: st.tick, launch: launch_tick, end: st.tick, after })
+                    let nd = commit_attempt(mut st, mut slots, mut dues, i, m, fp)
+                    if nd < next { next = nd }
+                } else if st.blocked_ready.low == 0 && st.blocked_ready.high == 0 && p.max_cost <= f.budget - st.spent && st.active == workers {
+                    break
+                }
+                i = next_member(st.ready, i + 1)
+            }
+            if !changed { break }
+        }
+        if st.active == 0 { break }
+        st.tick = next
+    }
+    let ok = st.passed == n
+    if ok {
+        sum.passed += 1
+        sum.time += st.tick
+        let seen = NOBODY
+        let cur = last_end_step
+        while cur != NO_SPAN {
+            let one = scratch.steps[cur.to_u64()]
+            let t_idx = one.task.to_u64()
+            sum.tasks[t_idx].held += one.end - one.start
+            sum.tasks[t_idx].waited += one.launch - one.start
+            if !has(seen, t_idx) {
+                seen = with(seen, t_idx)
+                sum.tasks[t_idx].decided += 1
+            }
+            cur = one.after
+        }
+    } else if !any_failed {
+        if budget_hit { sum.over_budget += 1 } else { sum.cancelled += 1 }
+    }
+    Try { passed: ok, finish: st.tick, spent: st.spent }
+}
+
+/// Baseline try for `improve`: captures per-task activity bitsets, pass ticks,
+/// attempt-1 plans, and (when the pool cannot contend) one critical path to the finish.
+pub fn baseline_try(p: Linked, seed: u64, mut scratch: Scratch) -> SeedBase {
+    let f = p.flow
+    let n = p.meta.len()
+    let has_high = n > 64
+    let unbounded = p.unbounded
+    let workers = f.workers
+    let capacity = f.capacity
+    init_slots(mut scratch.slots, mut scratch.dues, p)
+    if unbounded {
+        if scratch.parent.len() < n { scratch.parent = Vec.filled<u16>(n, NO_TASK.to_u16()) }
+        else { for i in 0..n { scratch.parent[i] = NO_TASK.to_u16() } }
+    }
+    let slots = scratch.slots.items.slice_mut(0, n)
+    let dues = scratch.dues.items.slice_mut(0, n)
+    let metas = p.meta.view_of()
+    let pass_tick = Vec.filled<u64>(n, std.u64.MAX)
+    let plans = SeedPlans.empty(n)
+    let ran_over_1 = NOBODY
+    let waited = NOBODY
+    let no_runner = NOBODY
+    let failed_run = NOBODY
+    let timed_out = NOBODY
+    let budget_hit = false
+    let last_task = NO_TASK
+    let st = clock_start(p)
+    loop {
+        if f.cancel > 0 && st.tick >= f.cancel { break }
+        let next = if f.cancel > 0 { f.cancel } else { std.u64.MAX }
+        for half in 0..2 {
+            let w = if half == 0 { st.ending.low } else { st.ending.high }
+            let base = half * 64
+            while w != 0 {
+                let i = base + w.trailing_zeros()
+                w = w & (w - 1)
+                let due = dues[i]
+                if due == st.tick {
+                    let m = metas[i]
+                    let s = slots[i]
+                    st.ending = without(st.ending, i)
+                    last_task = i
+                    let will_pass = !(s.run > m.timeout || s.fails)
+                    if will_pass { pass_tick[i] = st.tick }
+                    let prev_ready = st.ready
+                    finish_slot(mut st, mut slots, p, i, m, false, NO_TASK)
+                    if unbounded && will_pass {
+                        let nw = st.ready.low & (prev_ready.low ^ std.u64.MAX)
+                        while nw != 0 {
+                            let u = nw.trailing_zeros()
+                            nw = nw & (nw - 1)
+                            scratch.parent[u] = i.to_u16()
+                        }
+                        if has_high {
+                            let nw2 = st.ready.high & (prev_ready.high ^ std.u64.MAX)
+                            while nw2 != 0 {
+                                let u = 64 + nw2.trailing_zeros()
+                                nw2 = nw2 & (nw2 - 1)
+                                scratch.parent[u] = i.to_u16()
+                            }
+                        }
+                    }
+                } else if due < next { next = due }
+            }
+        }
+        next = step_queued(mut st, mut slots, mut dues, metas, has_high, NO_TASK, 0, next)
+        loop {
+            let changed = false
+            let i = next_member(st.ready, 0)
+            while i < NO_TASK {
+                let m = metas[i]
+                let blocked = slots[i].blocked
+                if blocked || m.cost > f.budget - st.spent {
+                    if !blocked { budget_hit = true }
+                    st.ready = without(st.ready, i)
+                    st.blocked_ready = without(st.blocked_ready, i)
+                    mark_failed(mut st, mut slots, p, i, false, NO_TASK)
+                    changed = true
+                } else if st.active < workers && m.units <= capacity - st.units {
+                    st.ready = without(st.ready, i)
+                    let att = slots[i].attempt.to_u64() + 1
+                    let fp = compute_attempt(p, p.flow.tasks[i], m, seed, i, att)
+                    if att == 1 {
+                        plans.plans[i] = fp
+                        plans.cached = with(plans.cached, i)
+                    }
+                    if fp.run > 1 { ran_over_1 = with(ran_over_1, i) }
+                    if fp.wait > 0 { waited = with(waited, i) }
+                    if fp.run == 0 { no_runner = with(no_runner, i) }
+                    if fp.fails && fp.run > 0 { failed_run = with(failed_run, i) }
+                    if fp.run > m.timeout { timed_out = with(timed_out, i) }
+                    let nd = commit_attempt(mut st, mut slots, mut dues, i, m, fp)
+                    if nd < next { next = nd }
+                } else if st.blocked_ready.low == 0 && st.blocked_ready.high == 0 && p.max_cost <= f.budget - st.spent && st.active == workers {
+                    break
+                }
+                i = next_member(st.ready, i + 1)
+            }
+            if !changed { break }
+        }
+        if st.active == 0 { break }
+        st.tick = next
+    }
+    let chain: Option<Members> = if unbounded && st.passed == n && f.cancel == 0 && !budget_hit && last_task < NO_TASK {
+        let on_chain = NOBODY
+        let cur = last_task
+        while cur < NO_TASK {
+            on_chain = with(on_chain, cur)
+            cur = scratch.parent[cur].to_u64()
+        }
+        .Some(on_chain)
+    } else { .None }
+    SeedBase {
+        result: Try { passed: st.passed == n, finish: st.tick, spent: st.spent },
+        ran_over_1, waited, no_runner, failed_run, timed_out, budget_hit,
+        pass_tick: move pass_tick,
+        uncontended_chain: chain,
+        plans: move plans
+    }
 }

@@ -56,20 +56,7 @@ pub fn longest_path(f: Flow) -> u64 {
     longest
 }
 
-// State is constant between ticks, so the last event before `tick` shows which
-// limit was full while the attempt waited.
-priv fn full_limit(t: Trace, before: u64, tick: u64) -> Cause {
-    let k = before
-    while k > 0 {
-        k -= 1
-        if t.events[k].tick < tick {
-            return if t.events[k].active >= t.flow.workers { .Workers } else { .Capacity }
-        }
-    }
-    .Capacity
-}
-
-priv fn begin(t: Trace, deps: Vec<u64>, spans: Vec<Span>, latest: Vec<Option<u64>>, at: u64) -> Span {
+priv fn begin(t: Trace, deps: Vec<u64>, spans: Vec<Span>, latest: Vec<Option<u64>>, at: u64, wait_cause: Cause, ended: Option<u64>) -> Span {
     let e = t.events[at]
     let ready: u64 = 0
     let after: Option<u64> = .None
@@ -90,11 +77,9 @@ priv fn begin(t: Trace, deps: Vec<u64>, spans: Vec<Span>, latest: Vec<Option<u64
         }
     }
     if e.tick > ready {
-        cause = full_limit(t, at, e.tick)
+        cause = wait_cause
         // Resources only come back when an attempt ends on this tick.
-        for s in 0..spans.len() {
-            if spans[s].end == e.tick && spans[s].start < e.tick { after = .Some(s) }
-        }
+        if ended is .Some(s) { after = .Some(s) }
     }
     Span { task: e.task, attempt: e.attempt, ready, start: e.tick, launch: e.tick, end: e.tick,
         ending: .Cancelled, cause, after, critical: false }
@@ -105,12 +90,24 @@ pub fn study(t: Trace) -> Study { study_with(t, dependencies(t.flow), longest_pa
 /// `deps` and `floor` are the same for every try of a flow, so many tries can share them.
 pub fn study_with(t: Trace, deps: Vec<Vec<u64>>, floor: u64) -> Study {
     let n = t.flow.tasks.len()
-    let spans: Vec<Span> = []
+    let spans = Vec.with_capacity<Span>(n)
     let latest = Vec.filled<Option<u64>>(n, .None)
     let passes: u64 = 0
     let wasted: u64 = 0
+    let has_prior = false
+    let prior_active: u64 = 0
+    let last_tick: u64 = 0
+    let last_active: u64 = 0
+    let last_end_tick: u64 = 0
+    let last_end_span: Option<u64> = .None
     for k in 0..t.events.len() {
         let e = t.events[k]
+        if k > 0 && e.tick != last_tick {
+            has_prior = true
+            prior_active = last_active
+        }
+        last_tick = e.tick
+        last_active = e.active
         if e.state == "start" && latest[e.task] is .Some(open) {
             if spans[open].attempt == e.attempt {
                 spans[open].launch = e.tick
@@ -118,7 +115,9 @@ pub fn study_with(t: Trace, deps: Vec<Vec<u64>>, floor: u64) -> Study {
             }
         }
         if e.state == "start" || e.state == "wait" {
-            let s = begin(t, deps[e.task], spans, latest, k)
+            let wait_cause: Cause = if has_prior && prior_active >= t.flow.workers { .Workers } else { .Capacity }
+            let ended: Option<u64> = if last_end_tick == e.tick { last_end_span } else { .None }
+            let s = begin(t, deps[e.task], spans, latest, k, wait_cause, ended)
             // Until the runner starts, the attempt has only waited.
             if e.state == "wait" { s.launch = std.u64.MAX }
             latest[e.task] = .Some(spans.len())
@@ -139,6 +138,16 @@ pub fn study_with(t: Trace, deps: Vec<Vec<u64>>, floor: u64) -> Study {
         spans[open].end = e.tick
         spans[open].launch = std.num.min(spans[open].launch, e.tick)
         spans[open].ending = ending
+        if spans[open].start < e.tick {
+            if last_end_tick != e.tick {
+                last_end_tick = e.tick
+                last_end_span = .Some(open)
+            } else if last_end_span is .Some(prev) {
+                if open > prev { last_end_span = .Some(open) }
+            } else {
+                last_end_span = .Some(open)
+            }
+        }
         if !(ending is .Passed) { wasted += t.flow.tasks[e.task].cost }
     }
     let chain: Vec<u64> = []

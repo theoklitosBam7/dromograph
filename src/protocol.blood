@@ -184,7 +184,7 @@ priv fn improve(q: Start) -> Improvements needs { std.tasks.Tasks } fails { Refu
     if s.edits.len() > CHANGES_MAX {
         fail Refusal { message: "This workflow has ${s.edits.len()} possible changes, and improve tests at most $CHANGES_MAX. Test single changes with what_if, or run the command: dromograph improve FILE" }
     }
-    let before = tries(all.now, VERSION)
+    let before = s.prepare(all.now, VERSION)
     s.advance(all.opened, all.now, all.edits, before, VERSION, s.edits.len())
     Improvements { tries: TRIES, tested: s.tested, useless: s.useless, before: odds(all.now, before),
         more_pass: improvements(all.opened, s.safer), finish_sooner: improvements(all.opened, s.faster) }

@@ -336,14 +336,150 @@ pub fn merged(made: Vec<Edit>, add: Edit) -> Edit {
     move e
 }
 
+priv struct SearchBase { linked: Linked, seeds: Vec<SeedBase>, old: Odds }
+
+priv fn baseline_share(p: Linked, first: u64) -> Vec<SeedBase> {
+    let scratch = Scratch.new(p.meta.len())
+    let all = Vec.with_capacity<SeedBase>(SHARE)
+    for seed in first..first + SHARE {
+        all.push(baseline_try(p, seed, mut scratch))
+    }
+    move all
+}
+
+priv fn run_baseline(now: Flow, version: u64) -> (Linked, Vec<SeedBase>, Vec<Try>) needs { std.tasks.Tasks } {
+    let p = linked(now, version)
+    let parts = std.tasks.par_map_dynamic(shares(), 1, { first => baseline_share(p, first) })
+    let seeds = Vec.with_capacity<SeedBase>(TRIES)
+    let before = Vec.with_capacity<Try>(TRIES)
+    for some in move parts {
+        for one in move some {
+            before.push(one.result)
+            seeds.push(move one)
+        }
+    }
+    (move p, move seeds, move before)
+}
+
+priv fn build_search_base(now: Flow, before: Vec<Try>, version: u64) -> SearchBase needs { std.tasks.Tasks } {
+    let (p, seeds, _) = run_baseline(now, version)
+    SearchBase { linked: move p, seeds: move seeds, old: odds(now, before) }
+}
+
+priv fn eval_edit(sb: SearchBase, opened: Flow, made: Vec<Edit>, before: Vec<Try>, e: Edit, mut scratch: Scratch, mut finishes: Vec<u64>, mut after: Vec<Try>) -> (Odds, Gain) {
+    let p = sb.linked
+    let no_cancel = p.flow.cancel == 0
+    let t = e.task
+    let prev = edit_in(made, t)
+    let new_job = changed_job(opened.tasks[t], merged(made, e))
+    let skip_deps = NOBODY
+    let skip_count: u64 = 0
+    let single_skip = NO_TASK
+    for id in e.skipped {
+        for d in p.deps[t] {
+            if p.flow.tasks[d].id == id && !has(skip_deps, d) {
+                skip_deps = with(skip_deps, d)
+                skip_count += 1
+                single_skip = d
+            }
+        }
+    }
+    let ov = Override { task: t, meta: meta_of_job(new_job), job: move new_job, skip_deps, skip_count }
+    // Identify pure single-change edits so tries that cannot change are skipped directly.
+    let only_no_fail = e.time == 100 && !e.at_once && e.no_failures && e.skipped.is_empty() && !prev.at_once && !prev.no_failures
+    let only_at_once = e.time == 100 && e.at_once && !e.no_failures && e.skipped.is_empty() && !prev.at_once && !prev.no_failures
+    let only_skip = e.time == 100 && !e.at_once && !e.no_failures && e.skipped.len() == 1 && skip_count == 1
+    let only_faster = e.time < 100 && !e.at_once && !e.no_failures && e.skipped.is_empty()
+
+    finishes.clear()
+    after.clear()
+    let cost: u64 = 0
+    let rest: u64 = 0
+    let any_changed = false
+    for seed in 0..TRIES {
+        let b = sb.seeds[seed]
+        let base_try = before[seed]
+        let safe_fail = !base_try.passed && no_cancel && !b.budget_hit
+        let unchanged = false
+        if only_no_fail {
+            unchanged = !has(b.failed_run, t)
+        } else if only_at_once {
+            if !has(b.waited, t) {
+                unchanged = true
+            } else if !has(b.no_runner, t) {
+                if safe_fail { unchanged = true }
+                else if b.uncontended_chain is .Some(chain) && !has(chain, t) { unchanged = true }
+            }
+        } else if only_skip {
+            let dt = b.pass_tick[single_skip]
+            if dt < std.u64.MAX {
+                if safe_fail {
+                    unchanged = true
+                } else if b.uncontended_chain is .Some(chain) && !has(chain, t) {
+                    unchanged = true
+                } else {
+                    for d2 in p.deps[t] {
+                        if d2 != single_skip && b.pass_tick[d2] >= dt {
+                            unchanged = true
+                            break
+                        }
+                    }
+                }
+            } else if safe_fail {
+                for d2 in p.deps[t] {
+                    if d2 != single_skip && b.pass_tick[d2] == std.u64.MAX {
+                        unchanged = true
+                        break
+                    }
+                }
+            }
+        } else if only_faster {
+            if !has(b.ran_over_1, t) {
+                unchanged = true
+            } else if !has(b.timed_out, t) {
+                if safe_fail { unchanged = true }
+                else if b.uncontended_chain is .Some(chain) && !has(chain, t) { unchanged = true }
+            }
+        }
+        let one = if unchanged { base_try } else { any_changed = true; run_override(p, ov, seed, b.plans, mut scratch) }
+        after.push(one)
+        cost += one.spent / TRIES
+        rest += one.spent % TRIES
+        if one.passed { finishes.push(one.finish) }
+    }
+    if !any_changed { return (sb.old, NO_GAIN) }
+    (summarize_odds(p.flow.workers, p.flow.capacity, mut finishes, cost, rest), gain(before, after))
+}
+
+priv fn eval_chunk(sb: SearchBase, opened: Flow, made: Vec<Edit>, before: Vec<Try>, edits: Vec<Edit>, start: u64, end: u64) -> Vec<(Odds, Gain)> {
+    let scratch = Scratch.slots_only(sb.linked.meta.len())
+    let finishes = Vec.with_capacity<u64>(std.num.min(TRIES, sb.old.passed + 64))
+    let after = Vec.with_capacity<Try>(TRIES)
+    let out = Vec.with_capacity<(Odds, Gain)>(end - start)
+    for i in start..end {
+        out.push(eval_edit(sb, opened, made, before, edits[i], mut scratch, mut finishes, mut after))
+    }
+    move out
+}
+
 /// The search for the best single change. It has tested the first `tested` of `edits`,
 /// and `useless` of those are no improvement. `safer` makes more tries pass, and `faster`
 /// saves time without a lower pass rate. Both start with the best.
-pub struct Search { edits: Vec<Edit>, tested: u64 = 0, useless: u64 = 0, safer: Vec<Tested> = [], faster: Vec<Tested> = [] }
+pub struct Search {
+    edits: Vec<Edit>, tested: u64 = 0, useless: u64 = 0, safer: Vec<Tested> = [], faster: Vec<Tested> = []
+    priv base: Option<SearchBase> = .None
+}
 
 /// `made` holds the changes to jobs so far. A change that they include is not tested.
 pub fn Search.open(opened: Flow, made: Vec<Edit>) -> Search {
     Search { edits: single_edits(opened).filter { e => merged(made, e) != edit_in(made, e.task) } }
+}
+
+/// Compute all baseline tries once and attach them to `s`, avoiding a separate `tries` call.
+pub fn Search.prepare(mut s: Search, now: Flow, version: u64) -> Vec<Try> needs { std.tasks.Tasks } {
+    let (p, seeds, before) = run_baseline(now, version)
+    s.base = .Some(SearchBase { linked: move p, seeds: move seeds, old: odds(now, before) })
+    move before
 }
 
 pub fn Search.done(s: Search) -> bool { s.tested == s.edits.len() }
@@ -351,20 +487,31 @@ pub fn Search.done(s: Search) -> bool { s.tested == s.edits.len() }
 /// Test the next `count` changes. `now` is `opened` with the changes in `made`, and
 /// perhaps another pool, and `before` holds its tries.
 pub fn Search.advance(mut s: Search, opened: Flow, now: Flow, made: Vec<Edit>, before: Vec<Try>, version: u64, count: u64) needs { std.tasks.Tasks } {
-    let old = odds(now, before)
-    for _ in 0..std.num.min(count, s.edits.len() - s.tested) {
-        let e = s.edits[s.tested].clone()
-        let changed = now.clone()
-        changed.tasks[e.task] = changed_job(opened.tasks[e.task], merged(made, e))
-        let after = tries(changed, version)
-        let one = odds(changed, after)
-        let times = gain(before, after)
-        let more = one.passed > old.passed
-        let sooner = times.saved > 0 && one.passed >= old.passed
-        if more { s.safer.push(Tested { edit: e.clone(), odds: one, gain: times }) }
-        if sooner { s.faster.push(Tested { edit: e.clone(), odds: one, gain: times }) }
-        if !more && !sooner { s.useless += 1 }
-        s.tested += 1
+    let take = std.num.min(count, s.edits.len() - s.tested)
+    if take == 0 { return }
+    if s.base.is_none() { s.base = .Some(build_search_base(now, before, version)) }
+    let .Some(sb) = s.base else { return }
+    let start = s.tested
+    let chunk: u64 = if take >= 128 { 2 } else { 1 }
+    let ranges: Vec<(u64, u64)> = []
+    let pos = start
+    while pos < start + take {
+        let stop = std.num.min(pos + chunk, start + take)
+        ranges.push((pos, stop))
+        pos = stop
+    }
+    let parts = std.tasks.par_map_dynamic(ranges, 1, { r => eval_chunk(sb, opened, made, before, s.edits, r.0, r.1) })
+    let old = sb.old
+    for some in parts {
+        for (one, times) in some {
+            let e = s.edits[s.tested].clone()
+            let more = one.passed > old.passed
+            let sooner = times.saved > 0 && one.passed >= old.passed
+            if more { s.safer.push(Tested { edit: e.clone(), odds: one, gain: times }) }
+            if sooner { s.faster.push(Tested { edit: e.clone(), odds: one, gain: times }) }
+            if !more && !sooner { s.useless += 1 }
+            s.tested += 1
+        }
     }
     if !s.done() { return }
     s.safer.sort_by({ a, b => by_most({ x => x.odds.passed }, { x => x.gain.saved }, a, b) })
@@ -385,9 +532,9 @@ pub fn tested_line(s: Search) -> str {
 pub fn improve_report(t: Trace, made: Vec<Edit>, path: str, markdown: bool = false) -> str needs { std.tasks.Tasks } {
     let opened = t.flow
     let f = changed_flow(opened, made)
-    let before = tries(f, t.version)
-    let now = odds(f, before)
     let s = Search.open(opened, made)
+    let before = s.prepare(f, t.version)
+    let now = odds(f, before)
     s.advance(opened, f, made, before, t.version, s.edits.len())
 
     let result = "${pass_sentence(now)} ${finish_sentence(f, now)}".trim().clone()

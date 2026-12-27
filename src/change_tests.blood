@@ -95,3 +95,114 @@ test "several jobs and their changes read back from the words that improve print
     assert edits == [Edit { task: 0, time: 80, at_once: true, no_failures: true }, Edit { task: 2, skipped: ["it's $$HOME"] }]
     assert edit_words(f, edits) == "build time=80% runner=at-once failures=none ship skip='it'\\''s $$HOME'"
 }
+
+priv fn same_tested(a: Vec<Tested>, b: Vec<Tested>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].edit != b[i].edit || std.json.encode(a[i].odds) != std.json.encode(b[i].odds) ||
+            a[i].gain.saved != b[i].gain.saved || a[i].gain.sooner != b[i].gain.sooner || a[i].gain.both != b[i].gain.both {
+            return false
+        }
+    }
+    true
+}
+
+test "fast search matches simulating every change from scratch" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let cases: Vec<(Flow, Vec<Edit>)> = [
+            // Uncontended with recorded waits, no-runner, runner failures and multi-dep skip.
+            (Flow { seed: 0, workers: 4, capacity: 4, budget: 99, cancel: 0, tasks: [
+                Job { retries: 1, history: [
+                    Recorded { wait: 3, run: 10, passed: true }, Recorded { wait: 40, run: 0, passed: false },
+                    Recorded { wait: 2, run: 5, passed: false }, Recorded { wait: 8, run: 21, passed: true }
+                ], ..job("a", 7) },
+                Job { history: [Recorded { wait: 4, run: 6, passed: true }, Recorded { wait: 0, run: 9, passed: false }], ..job("b", 4) },
+                Job { deps: ["a", "b"], timeout: 8, ticks: 10, fail_pct: 20, ..job("c", 10) },
+                Job { deps: ["c"], ..job("d", 3) }
+            ] }, []),
+            // Pre-existing `at_once` edit interacts with `no_failures` replacement index in `changed_job`.
+            (Flow { seed: 0, workers: 2, capacity: 4, budget: 99, cancel: 0, tasks: [
+                Job { history: [
+                    Recorded { wait: 3, run: 10, passed: true }, Recorded { wait: 40, run: 0, passed: false },
+                    Recorded { wait: 2, run: 5, passed: false }, Recorded { wait: 40, run: 0, passed: false },
+                    Recorded { wait: 8, run: 21, passed: true }
+                ], ..job("a", 7) },
+                Job { deps: ["a"], fail_pct: 30, ..job("b", 5) }
+            ] }, [Edit { task: 0, time: 80, at_once: true }]),
+            // Contended with cancellation and tight budget.
+            (Flow { seed: 0, workers: 1, capacity: 2, budget: 4, cancel: 9, tasks: [
+                Job { retries: 1, fail_pct: 40, cost: 2, ..job("a", 4) },
+                Job { fail_pct: 20, ..job("b", 3) },
+                Job { deps: ["a", "b"], ..job("c", 2) }
+            ] }, []),
+            // Uncontended baseline where skip introduces worker contention.
+            (Flow { seed: 0, workers: 2, capacity: 2, budget: 99, cancel: 0, tasks: [
+                job("a", 10),
+                job("b", 5),
+                Job { deps: ["a"], history: [
+                    Recorded { wait: 0, run: 8, passed: true }, Recorded { wait: 0, run: 25, passed: true }
+                ], ..job("test", 8) },
+                Job { deps: ["b"], ..job("c", 20) }
+            ] }, []),
+            // Uncontended 3-worker baseline where time=50% on `a` introduces worker contention.
+            (Flow { seed: 0, workers: 3, capacity: 3, budget: 99, cancel: 0, tasks: [
+                job("d", 8),
+                job("a", 8),
+                job("b", 5),
+                Job { deps: ["a"], ..job("t1", 8) },
+                Job { deps: ["a"], history: [
+                    Recorded { wait: 0, run: 8, passed: true }, Recorded { wait: 0, run: 25, passed: true }
+                ], ..job("t2", 8) },
+                Job { deps: ["b"], ..job("c", 20) }
+            ] }, []),
+            // Uncontended 3-worker baseline where runner=at-once on `a` introduces worker contention.
+            (Flow { seed: 0, workers: 3, capacity: 3, budget: 99, cancel: 0, tasks: [
+                job("d", 8),
+                Job { history: [Recorded { wait: 4, run: 4, passed: true }], ..job("a", 4) },
+                job("b", 5),
+                Job { deps: ["a"], ..job("t1", 8) },
+                Job { deps: ["a"], history: [
+                    Recorded { wait: 0, run: 8, passed: true }, Recorded { wait: 0, run: 25, passed: true }
+                ], ..job("t2", 8) },
+                Job { deps: ["b"], ..job("c", 20) }
+            ] }, []),
+            // Enough workers for every task, but capacity can still contend after an edit.
+            (Flow { seed: 0, workers: 4, capacity: 4, budget: 99, cancel: 0, tasks: [
+                Job { units: 2, ..job("a", 10) },
+                Job { units: 2, ..job("b", 5) },
+                Job { deps: ["a"], units: 2, history: [
+                    Recorded { wait: 0, run: 8, passed: true }, Recorded { wait: 0, run: 25, passed: true }
+                ], ..job("test", 8) },
+                Job { deps: ["b"], units: 2, ..job("c", 20) }
+            ] }, [])
+        ]
+        for (opened, made) in cases {
+            let now = changed_flow(opened, made)
+            let fast = Search.open(opened, made)
+            let before = fast.prepare(now, VERSION)
+            fast.advance(opened, now, made, before, VERSION, fast.edits.len())
+
+            let old = odds(now, before)
+            let ref_safer: Vec<Tested> = []
+            let ref_faster: Vec<Tested> = []
+            let ref_useless: u64 = 0
+            for e in fast.edits {
+                let changed = now.clone()
+                changed.tasks[e.task] = changed_job(opened.tasks[e.task], merged(made, e))
+                let after = tries(changed, VERSION)
+                let one = odds(changed, after)
+                let times = gain(before, after)
+                let more = one.passed > old.passed
+                let sooner = times.saved > 0 && one.passed >= old.passed
+                if more { ref_safer.push(Tested { edit: e.clone(), odds: one, gain: times }) }
+                if sooner { ref_faster.push(Tested { edit: e.clone(), odds: one, gain: times }) }
+                if !more && !sooner { ref_useless += 1 }
+            }
+            ref_safer.sort_by({ a, b => by_most({ x => x.odds.passed }, { x => x.gain.saved }, a, b) })
+            ref_faster.sort_by({ a, b => by_most({ x => x.gain.saved }, { x => x.odds.passed }, a, b) })
+            ref_safer.truncate(LISTED)
+            ref_faster.truncate(LISTED)
+            assert fast.useless == ref_useless && same_tested(fast.safer, ref_safer) && same_tested(fast.faster, ref_faster)
+        }
+    }
+}
