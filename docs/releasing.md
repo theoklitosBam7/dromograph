@@ -8,7 +8,7 @@ A release starts when you push a tag such as `v0.1.0` on a commit in `main`. The
 
 ## Release a version
 
-1. Set the new version in `package.blood` and in `VERSION_TEXT` in `src/main.blood`. Run the checks, commit the change and push it to `main`. Wait until the checks pass there.
+1. Set the new version in `package.blood` and in `PROGRAM_VERSION` in `src/main.blood`. Run the checks, commit the change and push it to `main`. Wait until the checks pass there.
 
 2. Draft the release notes with [git-cliff](https://git-cliff.org). It lists the features, fixes, performance changes and breaking changes since the last tag that change the program or its installation:
 

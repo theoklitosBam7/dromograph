@@ -264,6 +264,7 @@ r = rpc([init, ready, request(2,"tools/list"), call(3,"simulate",flow),
          call(25,"what_if",dict(flow=dict(flow,workers=0),job="test",time=50)),
          call(26,"improve",dict(flow=history)), call(27,"improve",dict(flow=dict(flow,workers=0))), call(28,"improve",dict(flow=flow,path="x")),
          call(29,"improve",dict(flow=wide(129))), "{"])
+assert r[1]["result"]["serverInfo"] == dict(name="dromograph", version=cli("--version").stdout.decode().split()[1])
 assert r[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {t["name"] for t in r[2]["result"]["tools"]} == {"validate","simulate","explain","forecast","improve","what_if","replay"}
 assert r[3]["result"]["structuredContent"] == trace

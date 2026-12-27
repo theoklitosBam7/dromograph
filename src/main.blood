@@ -53,7 +53,7 @@ priv const USAGE: str = """
     """
 
 // The same as in package.blood.
-priv const VERSION_TEXT: str = "dromograph 0.1.0\n"
+const PROGRAM_VERSION: str = "0.1.1"
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
     std.sys.Fs.read_text(path) catch {
@@ -132,7 +132,7 @@ priv fn cli(given: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cl
             return 0
         }
         if a[0] == "version" || a[0] == "--version" {
-            std.sys.Stdio.write_out(VERSION_TEXT)?
+            std.sys.Stdio.write_out("dromograph $PROGRAM_VERSION\n")?
             return 0
         }
         if a[0] == "example" {

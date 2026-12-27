@@ -237,7 +237,7 @@ pub fn serve() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
             mcp.Tool.new("what_if", "Change one job of an inline workflow and compare 1000 simulated tries before and after. Use this to test a fix instead of editing history, because edited history gives every try different random draws. Give the complete job name and at least one change: time is the new run time in percent of the present one, at_once removes recorded waits for a runner, no_failures removes its failures, and skip lists needs to remove. The optional list made holds changes that are already chosen, to this job or others: before includes them, and after adds the new change. A new time replaces an earlier one for the same job, and always counts from the recorded time. Returns pass counts out of 1000, finish ticks, and fix_first for the workflow after all changes. The results are estimates.", mcp.Schema.parse(what_if_schema())?),
             mcp.Tool.new("replay", "Check an inline trace, version 1, 2 or 3.", mcp.Schema.parse(trace_schema())?)
         ])?
-        let config = mcp.Session.Config.new("dromograph", "0.1.0")
+        let config = mcp.Session.Config.new("dromograph", PROGRAM_VERSION.clone())
         config.max_message_bytes = 1048576 // 128 jobs with 200 recorded attempts each
         config.max_in_flight = 1
         let session = mcp.Session.new(move config, move catalog)?
