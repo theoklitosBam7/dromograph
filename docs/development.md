@@ -45,6 +45,8 @@ Build before the smoke tests, because they run the built program.
 
 GitHub Actions runs the same checks on each push, and on pull requests from forks to `main`, in `.github/workflows/checks.yml`. A run for a fork waits until the owner has read the change and approved the run. The workflow skips changes to only `docs/` and `AGENTS.md`. A change to `README.md` runs the checks, because the smoke tests compare its example with the program. The runner is a Mac with Apple Silicon, because the window and the installer need one. The workflow installs Blood from its release and checks the hash of the archive. When you change the Blood version in `package.blood`, change the version and the hash there too. For a release tag, the [release workflow](releasing.md) runs these checks and publishes the program that they built.
 
+GitHub sometimes finds no Mac for a run, and cancels it after about 15 minutes. If no step ran, the result says nothing about the code, and you can ignore it when the checks passed on your Mac. Only the commit that you tag for a release needs a passed run. See [Releasing](releasing.md) to restart one.
+
 Blood commands can warn that they ignore `.blood/` as a store. Blood 0.0.25 keeps its state in the user cache, so the warning is harmless.
 
 ## What the tests cover

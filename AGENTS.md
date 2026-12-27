@@ -64,6 +64,8 @@ Run `blood test` while you edit. A code change is done when all of these hold:
 3. For a viewer change, you looked at a render of each state you changed, and at an 80×24 terminal. [Rendering](docs/viewers.md#rendering) says how.
 4. The docs match the new behavior. `docs/reference.md` owns the details, and `docs/development.md` says what each test covers and what it does not prove. `README.md` stays a short start for a new user. It holds the exact output of `explain example`, which the smoke tests compare, and `docs/assets/window.png` shows that example in the window.
 
+If a CI run on a push found no Mac, so no step ran, do not restart it, unless you will tag that commit for a release. A run that started and then failed is a real result. [Checks](docs/development.md#checks) explains why.
+
 ## Commits
 
 Use Conventional Commits for the subject line, such as `fix: keep the cursor in range`.
